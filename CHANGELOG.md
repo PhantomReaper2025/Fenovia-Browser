@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.4.0 — 2026-12-21 (native chrome)
+
+A real browser, all Rust. Phantom: "I need real browser okay not bullshit."
+
+- Liquid-glass chrome rebuilt native in egui over the embedded Servo
+  engine: tab strip with gradient F mark, back/forward/reload/home,
+  address pill with bookmark star, bookmarks bar, history/downloads/
+  shield/menu, find in page, dark/light themes.
+- Internal pages native: new tab (logo, clock, search, shortcut dials
+  over liquid background), settings, history, bookmarks, downloads, about.
+- Persistence: bookmarks, history, theme, bookmarks-bar visibility in
+  ~/.config/fenovia/state.json.
+- Proven by synthetic input in the real window: typed example.org in the
+  address bar, Enter navigated, tab title updated, history persisted;
+  new-tab button opens tabs; page links click through.
+- Python host deleted. `ui/index.html` remains as the design source.
+
 ## 0.3.0 — 2026-12-21 (native build, milestone 1)
 
 The Rust native build Phantom ordered. Engine compiled from source on

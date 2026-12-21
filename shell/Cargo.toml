@@ -1,6 +1,6 @@
 [package]
 name = "fenovia"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 description = "Fenovia Browser — Verdvia's browser, native Rust shell embedding Servo"
 license = "MIT"
@@ -13,6 +13,11 @@ url = "2.5"
 keyboard-types = "0.8"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "logging", "std", "tls12"] }
 tracing = "0.1"
+egui = "0.34"
+egui_glow = { version = "0.34", features = ["winit"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+time = { version = "0.3", features = ["formatting", "local-offset"] }
 
 # The engine is huge; keep our own crate fast to build and link.
 [profile.dev]

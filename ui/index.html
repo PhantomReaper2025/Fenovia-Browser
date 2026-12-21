@@ -1,0 +1,238 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Fenovia Browser</title>
+<link rel="icon" href="logo.svg">
+<style>
+:root{--ink:#04050b;--glass:rgba(14,17,36,.55);--raise:rgba(120,140,255,.12);--line:rgba(160,180,255,.16);--text:#eef1ff;--dim:#9aa3cc;--ice:#42dcff;--dawn:#ff6ad5;--vio:#7a5cff}
+[data-theme=light]{--ink:#eef0ff;--glass:rgba(255,255,255,.66);--raise:rgba(80,70,200,.09);--line:rgba(60,60,150,.18);--text:#14163a;--dim:#555b88;--ice:#0883a6;--dawn:#b82b8e}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%}
+body{font:14px/1.45 "Outfit","Segoe UI",system-ui,sans-serif;background:var(--ink);color:var(--text);overflow:hidden}
+button,input,select{font:inherit;color:inherit}
+button{background:none;border:0;cursor:pointer}
+:focus-visible{outline:2px solid var(--ice);outline-offset:-2px}
+svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;flex:none}
+/* Servo does not resolve currentColor inside SVG; name icon strokes */
+.ib svg,.omni svg,.search svg,.tab button svg,.find svg,.win svg{stroke:#eef1ff}
+[data-theme=light] .ib svg,[data-theme=light] .omni svg,[data-theme=light] .search svg,[data-theme=light] .tab button svg,[data-theme=light] .find svg,[data-theme=light] .win svg{stroke:#14163a}
+#liquid{position:fixed;inset:0;width:100%;height:100%;background:radial-gradient(at 20% 80%,#1b1250,#04050b 60%)}
+[data-theme=light] #liquid{filter:invert(1) hue-rotate(180deg);opacity:.45}
+.app{position:relative;display:flex;flex-direction:column;height:100vh}
+.strip{display:flex;align-items:flex-end;gap:8px;padding:9px 12px 0;height:52px;background:rgba(4,5,12,.55);backdrop-filter:blur(18px)}
+[data-theme=light] .strip{background:rgba(220,224,250,.6)}
+.logo{width:30px;height:30px;align-self:center;flex:none}
+.logo svg,.hero svg{width:100%;height:100%;stroke-width:11;filter:drop-shadow(0 0 8px #7a5cff99)}
+.tabwrap{position:relative;display:flex;align-items:flex-end;min-width:0;flex:0 1 auto}
+#tabs{display:flex;min-width:0;position:relative;z-index:1}
+#blob{position:absolute;bottom:0;height:42px;border-radius:18px 18px 0 0;background:var(--glass);box-shadow:inset 0 1px 0 rgba(255,255,255,.28);transition:left .45s cubic-bezier(.3,1.5,.5,1),width .45s cubic-bezier(.3,1.5,.5,1)}
+#blob::before,#blob::after{content:"";position:absolute;bottom:0;width:16px;height:16px}
+#blob::before{left:-16px;background:radial-gradient(circle at 0 0,transparent 15.5px,var(--glass) 16px)}
+#blob::after{right:-16px;background:radial-gradient(circle at 100% 0,transparent 15.5px,var(--glass) 16px)}
+.tab{display:flex;align-items:center;gap:9px;width:200px;min-width:0;flex:0 1 200px;height:42px;padding:0 10px 0 14px;cursor:pointer;color:var(--dim);white-space:nowrap}
+.tab:hover{color:var(--text)}
+.tab.on{color:var(--text)}
+.tab span{flex:1;overflow:hidden;text-overflow:ellipsis}
+.tab button{width:22px;height:22px;display:grid;place-items:center;border-radius:50%;flex:none}
+.tab button svg{width:14px;height:14px}
+.tab button:hover{background:var(--raise)}
+.fav{width:18px;height:18px;border-radius:50%;display:grid;place-items:center;font:700 10px/1 system-ui;color:#060814;background:linear-gradient(135deg,var(--ice),var(--dawn));flex:none}
+.win{margin-left:auto;align-self:center;display:flex;gap:2px}
+.win svg{width:14px;height:14px}
+main{flex:1;display:flex;flex-direction:column;min-height:0;min-width:0}
+.bar{display:flex;align-items:center;gap:4px;padding:9px 12px;background:var(--glass);backdrop-filter:blur(26px) saturate(160%);position:relative;z-index:8}
+.ib{width:34px;height:34px;display:grid;place-items:center;border-radius:50%;flex:none;transition:background .2s,box-shadow .2s}
+.ib:hover{background:var(--raise);box-shadow:inset 0 1px 0 rgba(255,255,255,.18)}
+.ib:disabled{opacity:.32;cursor:default;background:none;box-shadow:none}
+.omni{flex:1;min-width:0;display:flex;align-items:center;gap:9px;height:38px;padding:0 3px 0 15px;margin:0 6px;border-radius:19px;background:rgba(0,0,0,.28);border:1px solid var(--line);position:relative;overflow:hidden;transition:box-shadow .3s,border-color .3s}
+[data-theme=light] .omni{background:rgba(255,255,255,.7)}
+.omni:focus-within{border-color:var(--vio);box-shadow:0 0 0 3px #7a5cff40,0 0 26px #42dcff33}
+.omni input,.search input{flex:1;background:none;border:0;outline:0;min-width:0}
+.sweep{position:absolute;left:0;bottom:0;height:2px;width:0;background:linear-gradient(90deg,var(--vio),var(--ice),var(--dawn))}
+.sweep.go{animation:sw .8s ease-out}
+@keyframes sw{0%{width:0}90%{width:100%;opacity:1}100%{width:100%;opacity:0}}
+.marks{display:flex;gap:2px;padding:0 12px 8px;background:var(--glass);backdrop-filter:blur(26px);overflow-x:auto;border-bottom:1px solid var(--line)}
+.row{display:flex;align-items:center;gap:10px;padding:7px 10px;border-radius:12px;color:var(--dim);text-align:left;white-space:nowrap}
+.row:hover{background:var(--raise);color:var(--text)}
+.marks .row{padding:3px 11px;font-size:13px;border-radius:20px}
+.stage{flex:1;display:flex;min-height:0;position:relative}
+#view{flex:1;overflow:auto;min-width:0}
+.home{min-height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:28px 20px;text-align:center}
+.hero{width:104px;height:104px;animation:float 6s ease-in-out infinite}
+@keyframes float{50%{transform:translateY(-9px)}}
+.word{font-size:clamp(40px,7vw,62px);font-weight:600;letter-spacing:-.035em;line-height:1.15;margin-top:6px}
+.home p{color:var(--dim);margin-bottom:26px;font-variant-numeric:tabular-nums}
+.glass,.search,.dial b,.page,.pop,.find{background:var(--glass);backdrop-filter:blur(22px) saturate(170%);border:1px solid var(--line);box-shadow:inset 0 1px 0 rgba(255,255,255,.14),0 16px 44px rgba(0,0,0,.35)}
+.search{width:min(580px,100%);display:flex;align-items:center;gap:12px;padding:0 22px;height:58px;border-radius:29px}
+.search:focus-within{border-color:var(--vio);box-shadow:0 0 0 4px #7a5cff38,0 0 44px #42dcff40}
+.dials{display:flex;flex-wrap:wrap;justify-content:center;gap:18px;margin-top:30px;max-width:640px}
+.dial{width:84px;display:flex;flex-direction:column;align-items:center;gap:9px;font-size:13px}
+.dial b{width:60px;height:60px;display:grid;place-items:center;font-size:21px;font-weight:500;border-radius:46% 54% 52% 48%/52% 46% 54% 48%;transition:border-radius .5s,transform .3s}
+.dial:hover b{border-radius:50%;transform:translateY(-4px) scale(1.06)}
+.page{max-width:700px;margin:28px auto;padding:28px 26px;border-radius:26px;width:calc(100% - 24px)}
+.page h1{font-weight:500;font-size:27px;margin-bottom:14px;overflow-wrap:anywhere}
+.page p{color:var(--dim)}
+.item{display:flex;align-items:center;gap:12px;padding:12px 4px;border-bottom:1px solid var(--line)}
+.item:last-child{border:0}
+.item div{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.item small{display:block;color:var(--dim)}
+.item select{background:var(--ink);border:1px solid var(--line);border-radius:10px;padding:4px 8px}
+.item input[type=checkbox]{width:18px;height:18px;accent-color:var(--vio)}
+.pop{position:absolute;top:52px;right:10px;width:270px;border-radius:20px;padding:8px;z-index:9;background:rgba(14,17,38,.92)}
+[data-theme=light] .pop{background:rgba(255,255,255,.94)}
+.pop .row{width:100%;color:var(--text)}
+.pop .row kbd{margin-left:auto;color:var(--dim);font:12px inherit}
+.pop h2{font-size:15px;font-weight:600;padding:6px 10px}
+.web{position:relative;min-height:100%}.web img{width:100%;display:block;background:#fff}.loading{position:absolute;top:18px;left:50%;transform:translateX(-50%);z-index:4;padding:9px 18px;border-radius:20px;background:rgba(14,17,38,.92);border:1px solid var(--line);color:var(--dim);white-space:nowrap}.find{position:absolute;top:10px;right:14px;z-index:5;display:flex;gap:6px;align-items:center;border-radius:20px;padding:5px 12px}
+.find input{background:none;border:0;outline:0;width:170px}
+[hidden]{display:none!important}
+@media(max-width:700px){.marks,.win,#fwd,#homeBtn,.wide{display:none}.tab{padding:0 6px 0 10px;gap:5px}.tab:not(.on) button{display:none}}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<canvas id="liquid" aria-hidden="true"></canvas>
+<div class="app" id="app">
+<header class="strip">
+  <span class="logo" title="Fenovia"><svg viewBox="0 0 64 64" fill="none" stroke-linecap="round"><defs><linearGradient id="lg1" gradientUnits="userSpaceOnUse" x1="10" y1="58" x2="58" y2="6"><stop stop-color="#7a5cff"/><stop offset=".5" stop-color="#22d3ff"/><stop offset="1" stop-color="#ff6ad5"/></linearGradient></defs><path d="M19 55V25C19 13 28 8 37 11C45 14 50 12 55 8" stroke="url(#lg1)" stroke-width="11"/><path d="M19 36C27 30 33 40 43 33" stroke="url(#lg1)" stroke-width="10"/><circle cx="52" cy="29" r="4.5" fill="url(#lg1)" stroke="none"/></svg></span>
+  <div class="tabwrap"><div id="blob"></div><div id="tabs" role="tablist" aria-label="Tabs"></div></div>
+  <button class="ib" data-act="new" title="New tab (Alt+T)" aria-label="New tab"><svg viewBox="0 0 24 24" fill="none" stroke="#eef1ff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg></button>
+  <div class="win" aria-hidden="true"><span class="ib"><svg viewBox="0 0 24 24" fill="none" stroke="#eef1ff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/></svg></span><span class="ib"><svg viewBox="0 0 24 24" fill="none" stroke="#eef1ff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="5" width="14" height="14" rx="3"/></svg></span><span class="ib"><svg viewBox="0 0 24 24" fill="none" stroke="#eef1ff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12M18 6 6 18"/></svg></span></div>
+</header>
+<main>
+  <div class="bar">
+    <button class="ib" id="back" data-act="back" aria-label="Back"><svg viewBox="0 0 24 24" fill="none" stroke="#eef1ff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5m6-6-6 6 6 6"/></svg></button>
+    <button class="ib" id="fwd" data-act="fwd" aria-label="Forward"><svg viewBox="0 0 24 24" fill="none" stroke="#eef1ff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14m-6-6 6 6-6 6"/></svg></button>
+    <button class="ib" data-act="reload" aria-label="Reload"><svg viewBox="0 0 24 24" fill="none" stroke="#eef1ff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 1 0-2 6M20 4v7h-7"/></svg></button>
+    <button class="ib" id="homeBtn" data-go="fenovia://newtab" aria-label="Home"><svg viewBox="0 0 24 24" fill="none" stroke="#eef1ff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 11 12 4l8 7v9h-5v-6H9v6H4z"/></svg></button>
+    <form class="omni" id="omni">
+      <svg viewBox="0 0 24 24" fill="none" stroke="#eef1ff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg>
+      <input id="url" aria-label="Address" placeholder="Search or enter address" autocomplete="off">
+      <button type="button" class="ib" id="starBtn" data-act="star" aria-label="Bookmark this page"><svg viewBox="0 0 24 24" fill="none" stroke="#eef1ff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m12 4 2.4 5 5.6.7-4 3.9 1 5.4-5-2.7-5 2.7 1-5.4-4-3.9 5.6-.7z"/></svg></button>
+      <div class="sweep" id="sweep"></div>
+    </form>
+    <button class="ib wide" data-go="fenovia://history" aria-label="History"><svg viewBox="0 0 24 24" fill="none" stroke="#eef1ff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8"/><path d="M12 8v4l3 2"/></svg></button>
+    <button class="ib wide" data-go="fenovia://downloads" aria-label="Downloads"><svg viewBox="0 0 24 24" fill="none" stroke="#eef1ff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11m-5-5 5 5 5-5M5 20h14"/></svg></button>
+    <button class="ib" data-act="shield" aria-label="Privacy shield"><svg viewBox="0 0 24 24" fill="none" stroke="#eef1ff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 5 6v6c0 5 3 7.5 7 9 4-1.5 7-4 7-9V6z"/></svg></button>
+    <button class="ib" data-act="menu" aria-label="Menu"><svg viewBox="0 0 24 24" fill="none" stroke="#eef1ff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h.01M12 12h.01M19 12h.01" stroke-width="3"/></svg></button>
+    <div class="pop" id="menu" hidden>
+      <button class="row" data-act="new">New tab<kbd>Alt+T</kbd></button>
+      <button class="row" data-act="close">Close tab<kbd>Alt+W</kbd></button>
+      <button class="row" data-act="find">Find in page<kbd>Alt+F</kbd></button>
+      <button class="row" data-act="theme">Switch light or dark</button>
+      <button class="row" data-go="fenovia://bookmarks">Bookmarks</button>
+      <button class="row" data-go="fenovia://history">History</button>
+      <button class="row" data-go="fenovia://downloads">Downloads</button>
+      <button class="row" data-go="fenovia://settings">Settings</button>
+      <button class="row" data-go="fenovia://about">About Fenovia</button>
+    </div>
+    <div class="pop" id="shieldPop" hidden>
+      <h2>Privacy shield</h2>
+      <label class="item"><div>Block trackers</div><input type="checkbox" checked></label>
+      <label class="item"><div>Block third-party cookies</div><input type="checkbox" checked></label>
+      <label class="item"><div>Upgrade to HTTPS</div><input type="checkbox" checked></label>
+    </div>
+  </div>
+  <div class="marks" id="marks"></div>
+  <div class="stage">
+    <div class="find" id="find" hidden><input id="findIn" placeholder="Find in page" aria-label="Find in page"><span id="hits"></span><button data-act="find" aria-label="Close find"><svg viewBox="0 0 24 24" fill="none" stroke="#eef1ff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12M18 6 6 18"/></svg></button></div>
+    <div id="view"></div>
+  </div>
+</main>
+</div>
+
+
+<script>
+const $=id=>document.getElementById(id);
+const esc=s=>s.replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
+const NEW='fenovia://newtab';
+const names={[NEW]:'New tab','fenovia://bookmarks':'Bookmarks','fenovia://history':'History','fenovia://downloads':'Downloads','fenovia://settings':'Settings','fenovia://about':'About Fenovia'};
+let marks=[['Servo','https://servo.org'],['GitHub','https://github.com'],['MDN','https://developer.mozilla.org'],['Rust','https://rust-lang.org'],['Wikipedia','https://wikipedia.org']];
+let visits=[],tabs=[],cur=0,uid=0;
+const tab=()=>tabs.find(t=>t.id===cur);
+const url=()=>tab().stack[tab().i];
+const title=u=>names[u]||(u.startsWith('https://duckduckgo.com/?q=')?decodeURIComponent(u.split('q=')[1])+' – search':u.replace(/^https?:\/\/(www\.)?/,'').split('/')[0]);
+function fix(v){v=v.trim();if(!v)return NEW;if(/^(https?|fenovia):\/\//.test(v))return v;return /^[^\s]+\.[a-z]{2,}(\/\S*)?$/i.test(v)?'https://'+v:'https://duckduckgo.com/?q='+encodeURIComponent(v)}
+function go(u){const t=tab();t.stack=t.stack.slice(0,t.i+1);t.stack.push(u);t.i++;if(!u.startsWith('fenovia:'))visits.unshift([title(u),u,new Date().toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'})]);render(true)}
+function newTab(u=NEW){tabs.push({id:++uid,stack:[u],i:0});cur=uid;render(true)}
+function close(id){const n=tabs.findIndex(t=>t.id===id);tabs.splice(n,1);if(!tabs.length)return newTab();if(cur===id)cur=tabs[Math.min(n,tabs.length-1)].id;render()}
+const list=(rows,empty)=>rows.length?rows.map(([a,b,c])=>`<div class="item"><span class="fav">${esc(a[0].toUpperCase())}</span><div><a data-go="${esc(b)}" style="cursor:pointer">${esc(a)}</a><small>${esc(b)}</small></div><small>${c||''}</small></div>`).join(''):`<p>${empty}</p>`;
+const toggle=(a,b,on)=>`<label class="item"><div>${a}<small>${b}</small></div><input type="checkbox" ${on?'checked':''}></label>`;
+function content(u){
+ if(u===NEW)return `<div class="home"><div class="hero"><svg viewBox="0 0 64 64" fill="none" stroke-linecap="round"><defs><linearGradient id="lg2" gradientUnits="userSpaceOnUse" x1="10" y1="58" x2="58" y2="6"><stop stop-color="#7a5cff"/><stop offset=".5" stop-color="#22d3ff"/><stop offset="1" stop-color="#ff6ad5"/></linearGradient></defs><path d="M19 55V25C19 13 28 8 37 11C45 14 50 12 55 8" stroke="url(#lg2)" stroke-width="11"/><path d="M19 36C27 30 33 40 43 33" stroke="url(#lg2)" stroke-width="10"/><circle cx="52" cy="29" r="4.5" fill="url(#lg2)" stroke="none"/></svg></div><div class="word">Fenovia</div><p><span id="time"></span>, <span id="date"></span></p><form class="search" id="big"><svg viewBox="0 0 24 24" fill="none" stroke="#eef1ff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg><input aria-label="Search the web" placeholder="Search the web" autocomplete="off"></form><div class="dials">${marks.slice(0,6).map(m=>`<button class="dial" data-go="${esc(m[1])}"><b>${esc(m[0][0])}</b>${esc(m[0])}</button>`).join('')}</div></div>`;
+ let h;
+ if(u==='fenovia://bookmarks')h=list(marks,'No bookmarks yet. Press the star in the address bar to add one.');
+ else if(u==='fenovia://history')h=list(visits,'No history yet. Pages you visit appear here.');
+ else if(u==='fenovia://downloads')h='<p>No downloads yet. Files you save appear here.</p>';
+ else if(u==='fenovia://settings')h=`<label class="item"><div>Appearance</div><select id="theme"><option value="dark">Dark</option><option value="light">Light</option></select></label><label class="item"><div>Search engine</div><select><option>DuckDuckGo</option></select></label>`+toggle('Show bookmarks bar','Below the address bar',$('marks').hidden===false)+toggle('Restore tabs on start','Reopen your last session',true);
+ else if(u==='fenovia://about')h='<p>Fenovia Browser 0.2. Pages are rendered by the Servo engine across a process boundary and shown here; the interface itself is one surface shared by you and the Resident.</p>';
+ else return `<div class="web"><div class="loading" id="loading">Servo is rendering ${esc(title(u))}…</div><img alt="${esc(title(u))}" src="/api/render?url=${encodeURIComponent(u)}" onload="document.getElementById('loading')?.remove()" onerror="document.getElementById('loading').textContent='Servo could not render this page.'"></div>`;
+ return `<div class="page"><h1>${names[u]}</h1>${h}</div>`;
+}
+function render(load){
+ const u=url(),t=tab();
+ $('tabs').innerHTML=tabs.map(x=>{const n=title(x.stack[x.i]);return `<div class="tab ${x.id===cur?'on':''}" role="tab" tabindex="0" aria-selected="${x.id===cur}" data-tab="${x.id}" title="${esc(n)}"><i class="fav" style="font-style:normal">${esc(n[0].toUpperCase())}</i><span>${esc(n)}</span><button data-close="${x.id}" aria-label="Close tab"><svg viewBox="0 0 24 24" fill="none" stroke="#eef1ff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12M18 6 6 18"/></svg></button></div>`}).join('');
+ $('marks').innerHTML=marks.map(m=>`<button class="row" data-go="${esc(m[1])}">${esc(m[0])}</button>`).join('');
+ $('url').value=u===NEW?'':u;
+ $('back').disabled=t.i===0;$('fwd').disabled=t.i===t.stack.length-1;
+ $('starBtn').style.color=marks.some(m=>m[1]===u)?'var(--dawn)':'';
+ $('view').innerHTML=content(u);
+ if($('theme')){$('theme').value=document.documentElement.dataset.theme||'dark'}
+ $('menu').hidden=$('shieldPop').hidden=true;
+ if(load){const s=$('sweep');s.classList.remove('go');void s.offsetWidth;s.classList.add('go')}
+ tick();blob();
+}
+function tick(){if(!$('time'))return;const d=new Date();$('time').textContent=d.toLocaleTimeString([], {hour:'2-digit',minute:'2-digit',hourCycle:'h23'});$('date').textContent=d.toLocaleDateString('en-GB',{weekday:'long',day:'numeric',month:'long'})}
+function blob(){const on=document.querySelector('.tab.on');if(on){$('blob').style.left=on.offsetLeft+'px';$('blob').style.width=on.offsetWidth+'px'}}
+(function(){
+ const c=$('liquid'),gl=c.getContext('webgl');if(!gl)return;
+ const sh=(type,src)=>{const o=gl.createShader(type);gl.shaderSource(o,src);gl.compileShader(o);return o};
+ const p=gl.createProgram();
+ gl.attachShader(p,sh(gl.VERTEX_SHADER,'attribute vec2 a;void main(){gl_Position=vec4(a,0,1);}'));
+ gl.attachShader(p,sh(gl.FRAGMENT_SHADER,`precision mediump float;uniform vec2 r,m;uniform float t;
+ void main(){vec2 uv=(gl_FragCoord.xy*2.-r)/min(r.x,r.y);vec2 q=uv*.85;
+ float d=length(uv-m);q+=.12*exp(-d*d*5.)*sin(d*18.-t*3.);
+ for(float i=1.;i<5.;i++){q+=.55/i*vec2(sin(i*q.y+t*.21+i),cos(i*q.x-t*.17+i*1.7));}
+ float a=.5+.5*sin(q.x*1.6+q.y);float b=.5+.5*sin(q.y*2.1-q.x+2.);
+ float edge=pow(1.-abs(sin(q.x+q.y*1.3)),7.);
+ vec3 col=vec3(.012,.015,.04);
+ col+=vec3(.20,.09,.55)*pow(a,3.)*.75;col+=vec3(.02,.34,.50)*pow(b,4.)*.6;
+ col+=mix(vec3(.25,.75,1.),vec3(1.,.35,.8),a)*edge*.32;
+ col*=1.-.28*dot(uv*.5,uv*.5);gl_FragColor=vec4(col,1);}`));
+ gl.linkProgram(p);gl.useProgram(p);
+ gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),gl.STATIC_DRAW);
+ gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,2,gl.FLOAT,false,0,0);
+ const R=gl.getUniformLocation(p,'r'),M=gl.getUniformLocation(p,'m'),T=gl.getUniformLocation(p,'t');
+ let mx=9,my=9;const still=matchMedia('(prefers-reduced-motion:reduce)').matches||location.search.includes('still');
+ addEventListener('pointermove',e=>{const k=Math.min(innerWidth,innerHeight);mx=(e.clientX*2-innerWidth)/k;my=(innerHeight-e.clientY*2)/k});
+ const draw=ms=>{const w=innerWidth*.6|0,h=innerHeight*.6|0;if(c.width!==w||c.height!==h){c.width=w;c.height=h;gl.viewport(0,0,w,h)}
+  gl.uniform2f(R,w,h);gl.uniform2f(M,mx,my);gl.uniform1f(T,ms/1000+8);gl.drawArrays(gl.TRIANGLES,0,3);if(!still)requestAnimationFrame(draw)};
+ requestAnimationFrame(draw);
+})();
+const theme=v=>{document.documentElement.dataset.theme=v};
+const acts={new:()=>newTab(),close:()=>close(cur),back:()=>{tab().i--;render(true)},fwd:()=>{tab().i++;render(true)},reload:()=>render(true),
+ star:()=>{const u=url();if(u.startsWith('fenovia:'))return;const n=marks.findIndex(m=>m[1]===u);n<0?marks.push([title(u),u]):marks.splice(n,1);render()},
+ menu:()=>{$('shieldPop').hidden=true;$('menu').hidden=!$('menu').hidden},
+ shield:()=>{$('menu').hidden=true;$('shieldPop').hidden=!$('shieldPop').hidden},
+ theme:()=>{theme(document.documentElement.dataset.theme==='light'?'dark':'light');$('menu').hidden=true},
+ find:()=>{const f=$('find');f.hidden=!f.hidden;$('menu').hidden=true;$('findIn').value='';$('hits').textContent='';if(!f.hidden)$('findIn').focus()}};
+document.addEventListener('click',e=>{const q=s=>e.target.closest(s);let m;
+ if(m=q('[data-close]'))return close(+m.dataset.close);
+ if(m=q('[data-tab]')){cur=+m.dataset.tab;return render()}
+ if(m=q('[data-go]'))return go(m.dataset.go);
+ if(m=q('[data-act]'))return acts[m.dataset.act]();
+ if(!q('.pop'))$('menu').hidden=$('shieldPop').hidden=true});
+document.addEventListener('submit',e=>{e.preventDefault();go(fix(e.target.querySelector('input').value))});
+document.addEventListener('change',e=>{if(e.target.id==='theme')theme(e.target.value);else if(e.target.closest('.item')?.textContent.includes('bookmarks bar'))$('marks').hidden=!e.target.checked});
+$('findIn').addEventListener('input',e=>{const s=e.target.value.toLowerCase(),n=s?$('view').innerText.toLowerCase().split(s).length-1:0;$('hits').textContent=s?n+' found':''});
+document.addEventListener('keydown',e=>{
+ if(e.key==='Escape'){$('menu').hidden=$('shieldPop').hidden=$('find').hidden=true}
+ if(e.key==='Enter'&&e.target.dataset.tab){cur=+e.target.dataset.tab;render()}
+ const k={KeyT:'new',KeyW:'close',KeyF:'find'}[e.code];if(e.altKey&&k){e.preventDefault();acts[k]()}
+ if(e.altKey&&e.code==='KeyL'){e.preventDefault();$('url').select()}});
+addEventListener('resize',blob);setInterval(tick,1000);newTab(new URLSearchParams(location.search).get('open')||NEW);
+</script>
+</body>
+</html>

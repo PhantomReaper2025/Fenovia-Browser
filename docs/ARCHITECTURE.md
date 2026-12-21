@@ -31,11 +31,14 @@ and a verdict that starts at `UNJUDGED`. The Resident reads the record
 alongside the page, the same way it reads every other typed object in
 Verdvia.
 
-In v0.1 the shell drives the Servo binary (`servoshell --headless`) per
-navigation. The roadmap replaces that with native Servo embedding in one
-Rust binary — the boundary stays, the transport gets faster and
-interactive (links, forms, live DOM access for the Resident through typed
-interfaces, never synthetic mouse control).
+In v0.2 the interface is the liquid-glass UI in `ui/index.html`, served by
+`fenovia.py`, which renders each navigation through the Servo binary
+(`servoshell --headless`, cached) and shows the rendered surface in the
+interface. The Fenovia window is Servo itself displaying that interface.
+The roadmap replaces the render transport with native Servo embedding in
+one Rust binary — the boundary stays, the transport gets interactive
+(links, forms, live DOM access for the Resident through typed interfaces,
+never synthetic mouse control).
 
 ## Branches, not tabs
 

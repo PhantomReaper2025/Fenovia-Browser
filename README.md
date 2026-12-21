@@ -26,26 +26,33 @@ The Fenovia window itself is Servo showing the interface.
 Pinned engine: **Servo v0.9.0** (x86_64 Linux), fetched and checksum-verified
 by `scripts/fetch-servo.sh`. Servo is MPL-2.0; Fenovia's own code is MIT.
 
-## Status — v0.4.0, a real browser, honest limits
+## Status — v1.0.0, complete, honest limits
 
 Working today, on the build VM, all Rust:
 
-- **Native shell** (`shell/`): Servo 0.9 embedded in-process, liquid-glass
-  chrome in egui — tabs, address bar with search, back/forward/reload/home,
-  bookmarks bar + star, menu, privacy shield, find in page, dark/light
-- **Internal pages**: new tab (clock, search, shortcut dials), settings,
-  history, bookmarks, downloads, about (`fenovia://…`)
-- **Persistence**: bookmarks, history, theme in `~/.config/fenovia/state.json`
-- Proven by synthetic input in the real window: address-bar typing
-  navigates, tabs open/close/switch, page links click through
+- **Browser**: tabs (branch with Alt+B), address bar with search,
+  back/forward/reload/home, bookmarks bar + star, menu, find in page,
+  zoom, loading indicator, session restore, dark/light
+- **Shield that gates**: tracker requests blocked at the network layer
+  and counted, page cookie writes blocked, HTTP→HTTPS upgrade
+- **Downloads**: real fetches to ~/Downloads with records
+- **Resident panel**: autonomy dial off/shadow/live, provenance card,
+  summarize, ask (answers from the page; shadow holds, live lands)
+- **Provenance**: every page recorded with verdict UNJUDGED,
+  fenovia://provenance
+- **Internal pages**: new tab, settings, history, bookmarks, downloads,
+  about, provenance
+- **Persistence**: everything in `~/.config/fenovia/state.json`
+- **Packaging**: `flake.nix` for Verdvia/NixOS, desktop entry, icon,
+  `packaging/install.sh`
 
 Not yet, and not claimed:
 
-- Privacy shield switches are visual until they gate the engine
-- Downloads page is a shell until download handling lands
-- No Verdvia integration yet: Resident in-page, dial gating, provenance
-  records, branching tabs — that is the system milestone
-- Not packaged into the Verdvia flake/ISO yet
+- The Verdvia ISO (Build 039) still has to include the flake package —
+  that lands in the Verdvia repo, not here
+- The Resident answers from page text locally; in Verdvia it wires to
+  the Resident service and the store's judge path
+- Servo is a young engine: some sites will break in ways Chrome would not
 
 ## Run it
 
@@ -92,11 +99,8 @@ screenshots/           interface design shots (new tab, settings, light, shield)
 
 ## Roadmap
 
-1. **Verdvia integration** — Resident in the page under the autonomy
-   dial, provenance record per page, tabs as branches.
-2. **Shield that gates** — tracker/cookie/HTTPS switches wired into the
-   engine, downloads handled for real.
-3. **Packaging** — Fenovia in the Verdvia flake and ISO, default browser
-   of the system.
-4. **Verdicts that compound** — provenance records accumulate into a
+1. **In the ISO** — Fenovia as Verdvia's default browser via the flake.
+2. **Resident service wiring** — panel talks to Verdvia's Resident,
+   actions through fork → judge → promote, provenance into the store.
+3. **Verdicts that compound** — provenance records accumulate into a
    per-source trust history the judge can actually use.

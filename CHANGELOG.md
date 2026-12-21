@@ -1,5 +1,32 @@
 # Changelog
 
+## 1.0.0 — 2026-12-21 (complete)
+
+Phantom: "Complete it fully." Every gap named at 0.4.0 closed.
+
+- **Shield that gates**: tracker requests intercepted at the network
+  layer (40+ tracker hosts, counted live in the shield panel — proven:
+  3 blocked on the tracker test page), page cookie writes blocked by
+  user script, HTTP upgraded to HTTPS. Toggles persist.
+- **Downloads for real**: download links and "Download this page" fetch
+  to ~/Downloads with records (name, size, status, path) on
+  fenovia://downloads. Proven: dummy.pdf, 13,264 bytes, complete.
+- **Resident panel**: autonomy dial (off/shadow/live, persisted),
+  provenance card, summarize page from its own text, ask the Resident
+  (answers from page text; shadow holds actions, live lands them,
+  off refuses), branch tab.
+- **Branching tabs**: Alt+B forks the tab, recorded in provenance.
+- **Provenance**: every page recorded (host, URL, verdict UNJUDGED,
+  branch parent, time) at fenovia://provenance.
+- **Session restore**, loading indicator, zoom (Ctrl++/−), menu/shield/
+  find as panels.
+- **Packaging**: flake.nix (Nix package + app + dev shell, for the
+  Verdvia ISO), desktop entry, icon, install.sh.
+
+Still outside this repo, honestly: the ISO itself (Verdvia Build 039)
+must include the flake package; the Resident here answers from page
+text locally until it is wired to Verdvia's Resident service in-system.
+
 ## 0.4.0 — 2026-12-21 (native chrome)
 
 A real browser, all Rust. Phantom: "I need real browser okay not bullshit."

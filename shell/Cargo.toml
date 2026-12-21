@@ -1,0 +1,23 @@
+[package]
+name = "fenovia"
+version = "0.3.0"
+edition = "2021"
+description = "Fenovia Browser — Verdvia's browser, native Rust shell embedding Servo"
+license = "MIT"
+
+[dependencies]
+servo = { version = "0.9", features = ["webgl"] }
+winit = "0.30"
+euclid = "0.22"
+url = "2.5"
+keyboard-types = "0.8"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "logging", "std", "tls12"] }
+tracing = "0.1"
+
+# The engine is huge; keep our own crate fast to build and link.
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.release]
+debug = 0

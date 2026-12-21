@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.0 — 2026-12-21 (native build, milestone 1)
+
+The Rust native build Phantom ordered. Engine compiled from source on
+the VM; no OOM, lld link.
+
+- `shell/` — native Rust crate embedding Servo 0.9 in-process
+  (`servo` crate from crates.io): winit window, full input to the engine
+  (mouse click/move, wheel, keyboard, resize), Alt+arrows back/forward,
+  Ctrl+R reload, page title in the window.
+- Proven interactive, not a viewer: servo.org loaded in the native
+  window, synthetic click on "Download" navigated to
+  servo.org/download/ inside Fenovia (docs/native.png).
+- Next milestone: the liquid-glass chrome (tabs, address bar, bookmarks
+  bar, shield) rebuilt native on this window; the Python host retires.
+
 ## 0.2.0 — 2026-12-21
 
 Phantom's interface replaces the 0.1.0 shell UI — his call, same night.

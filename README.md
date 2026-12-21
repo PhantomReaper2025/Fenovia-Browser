@@ -26,9 +26,15 @@ The Fenovia window itself is Servo showing the interface.
 Pinned engine: **Servo v0.9.0** (x86_64 Linux), fetched and checksum-verified
 by `scripts/fetch-servo.sh`. Servo is MPL-2.0; Fenovia's own code is MIT.
 
-## Status — v0.2.0, honest limits
+## Status — v0.3.0 native build in progress, honest limits
 
 Working today, on the build VM:
+
+- **Native Rust shell** (`shell/`): Servo 0.9 embedded in-process, real
+  browser window — links click, pages scroll, keyboard reaches the page.
+  Proven: servo.org → click "Download" → servo.org/download/ inside
+  Fenovia (`docs/native.png`). Chrome (tabs/address bar) is the next
+  milestone; until it lands, the interface below remains the face.
 
 - The liquid-glass interface: top tabs with sliding highlight, animated
   WebGL background, glass panels, bookmarks bar, menu, privacy shield,
@@ -69,7 +75,8 @@ use a Servo binary from somewhere else.
 ## Layout
 
 ```
-fenovia.py             local host: serves the UI, renders via Servo, opens the window
+shell/                 native Rust shell embedding Servo (the real browser)
+fenovia.py             0.2 local host: serves the UI, renders via Servo (retiring)
 ui/index.html          the interface (single file, no build step)
 ui/logo.svg            the Fenovia mark
 scripts/fetch-servo.sh pinned engine fetch + checksum verification

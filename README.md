@@ -26,7 +26,7 @@ The Fenovia window itself is Servo showing the interface.
 Pinned engine: **Servo v0.9.0** (x86_64 Linux), fetched and checksum-verified
 by `scripts/fetch-servo.sh`. Servo is MPL-2.0; Fenovia's own code is MIT.
 
-## Status — v1.0.0, complete, honest limits
+## Status — v1.0.1, Phantom's design, engine complete
 
 Working today, on the build VM, all Rust:
 
@@ -36,10 +36,6 @@ Working today, on the build VM, all Rust:
 - **Shield that gates**: tracker requests blocked at the network layer
   and counted, page cookie writes blocked, HTTP→HTTPS upgrade
 - **Downloads**: real fetches to ~/Downloads with records
-- **Resident panel**: autonomy dial off/shadow/live, provenance card,
-  summarize, ask (answers from the page; shadow holds, live lands)
-- **Provenance**: every page recorded with verdict UNJUDGED,
-  fenovia://provenance
 - **Internal pages**: new tab, settings, history, bookmarks, downloads,
   about, provenance
 - **Persistence**: everything in `~/.config/fenovia/state.json`
@@ -50,8 +46,6 @@ Not yet, and not claimed:
 
 - The Verdvia ISO (Build 039) still has to include the flake package —
   that lands in the Verdvia repo, not here
-- The Resident answers from page text locally; in Verdvia it wires to
-  the Resident service and the store's judge path
 - Servo is a young engine: some sites will break in ways Chrome would not
 
 ## Run it
@@ -100,7 +94,5 @@ screenshots/           interface design shots (new tab, settings, light, shield)
 ## Roadmap
 
 1. **In the ISO** — Fenovia as Verdvia's default browser via the flake.
-2. **Resident service wiring** — panel talks to Verdvia's Resident,
-   actions through fork → judge → promote, provenance into the store.
-3. **Verdicts that compound** — provenance records accumulate into a
+2. **Verdicts that compound** — provenance records accumulate into a
    per-source trust history the judge can actually use.

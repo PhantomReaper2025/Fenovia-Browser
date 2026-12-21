@@ -66,7 +66,6 @@ enum Page {
     Bookmarks,
     Downloads,
     About,
-    Provenance,
 }
 
 impl Page {
@@ -79,7 +78,6 @@ impl Page {
             Page::Bookmarks => "fenovia://bookmarks",
             Page::Downloads => "fenovia://downloads",
             Page::About => "fenovia://about",
-            Page::Provenance => "fenovia://provenance",
         }
     }
     fn title(self) -> &'static str {
@@ -91,7 +89,6 @@ impl Page {
             Page::Bookmarks => "Bookmarks",
             Page::Downloads => "Downloads",
             Page::About => "About Fenovia",
-            Page::Provenance => "Provenance",
         }
     }
     fn from_address(address: &str) -> Option<Page> {
@@ -102,7 +99,6 @@ impl Page {
             "fenovia://bookmarks" => Some(Page::Bookmarks),
             "fenovia://downloads" => Some(Page::Downloads),
             "fenovia://about" => Some(Page::About),
-            "fenovia://provenance" => Some(Page::Provenance),
             _ => None,
         }
     }
@@ -233,8 +229,6 @@ struct Chrome {
     shield_open: bool,
     find_open: bool,
     toolbar_height: f32,
-    resident_open: bool,
-    resident_input: String,
 }
 
 enum Command {
@@ -251,11 +245,6 @@ enum Command {
     ToggleTheme,
     ToggleBookmarksBar,
     Find(String),
-    BranchTab,
-    ToggleResident,
-    SetDial(String),
-    ResidentAsk(String),
-    Summarize,
     DownloadCurrent,
     Zoom(f32),
     ShieldChanged,
@@ -275,7 +264,6 @@ struct AppState {
     user_content: Rc<UserContentManager>,
     cookie_script: RefCell<Option<Rc<UserScript>>>,
     blocked: Cell<u64>,
-    resident_log: Rc<RefCell<Vec<(String, String)>>>,
 }
 
 impl AppState {
@@ -450,48 +438,6 @@ impl AppState {
                     }
                 }
             },
-            Command::BranchTab => {
-                let index = self.active_tab_index();
-                let current = self
-                    .tabs
-                    .borrow()
-                    .get(index)
-                    .map(|t| (t.page, t.url.clone(), t.title.clone()));
-                if let Some((page, url, title)) = current {
-                    if page == Page::Web {
-                        self.new_tab(Page::Web, Url::parse(&url).ok());
-                        let new_index = self.active_tab_index();
-                        let mut tabs = self.tabs.borrow_mut();
-                        if let Some(tab) = tabs.get_mut(new_index) {
-                            tab.branch = true;
-                            tab.title = format!("⑂ {title}");
-                        }
-                        drop(tabs);
-                        self.record_provenance(&url, &title);
-                        self.resident_log
-                            .borrow_mut()
-                            .push(("Resident".into(), format!("Branched {title} — fork recorded in provenance, verdict UNJUDGED.")));
-                    }
-                }
-                self.window.request_redraw();
-            },
-            Command::ToggleResident => {
-                let mut chrome = self.chrome.borrow_mut();
-                chrome.resident_open = !chrome.resident_open;
-                self.window.request_redraw();
-            },
-            Command::SetDial(dial) => {
-                let mut persisted = self.persisted.borrow_mut();
-                persisted.dial = dial.clone();
-                save_persisted(&persisted);
-                drop(persisted);
-                self.resident_log
-                    .borrow_mut()
-                    .push(("Resident".into(), format!("Dial set to {dial}.")));
-                self.window.request_redraw();
-            },
-            Command::Summarize => self.resident_page_action("summarize"),
-            Command::ResidentAsk(question) => self.resident_ask(&question),
             Command::DownloadCurrent => {
                 let index = self.active_tab_index();
                 let url = self
@@ -527,128 +473,7 @@ impl AppState {
         self.save_session();
     }
 
-    fn resident_page_action(&self, _kind: &str) {
-        let dial = self.persisted.borrow().dial.clone();
-        if dial == "off" {
-            self.resident_log.borrow_mut().push((
-                "Resident".into(),
-                "Dial is off — I read nothing and act on nothing.".into(),
-            ));
-            self.window.request_redraw();
-            return;
-        }
-        let index = self.active_tab_index();
-        let tabs = self.tabs.borrow();
-        if let Some(tab) = tabs.get(index).filter(|t| t.page == Page::Web) {
-            let log = self.resident_log.clone();
-            tab.webview.evaluate_javascript(
-                "(document.body ? document.body.innerText : '').slice(0, 6000)",
-                move |result| {
-                    let text = match result {
-                        Ok(JSValue::String(text)) => text,
-                        _ => String::new(),
-                    };
-                    let summary = summarize_text(&text);
-                    log.borrow_mut().push(("Resident".into(), summary));
-                },
-            );
-        } else {
-            self.resident_log.borrow_mut().push((
-                "Resident".into(),
-                "No web page in this tab to summarize.".into(),
-            ));
-        }
-        self.window.request_redraw();
-    }
 
-    fn resident_ask(&self, question: &str) {
-        let question = question.trim().to_string();
-        if question.is_empty() {
-            return;
-        }
-        self.resident_log
-            .borrow_mut()
-            .push(("You".into(), question.clone()));
-        let dial = self.persisted.borrow().dial.clone();
-        let lower = question.to_lowercase();
-        if dial == "off" {
-            self.resident_log.borrow_mut().push((
-                "Resident".into(),
-                "Dial is off. Turn it to shadow or live and I will work.".into(),
-            ));
-        } else if lower.starts_with("go to ") || lower.starts_with("open ") {
-            let target = question
-                .splitn(2, ' ')
-                .nth(1)
-                .unwrap_or_default()
-                .trim()
-                .to_string();
-            if dial == "shadow" {
-                self.resident_log.borrow_mut().push((
-                    "Resident".into(),
-                    format!("Shadow: I would navigate to {target}. Held, not landed — set dial to live to let me act."),
-                ));
-            } else {
-                self.resident_log
-                    .borrow_mut()
-                    .push(("Resident".into(), format!("Navigating to {target}.")));
-                self.navigate_active(&target);
-            }
-        } else if lower.contains("summar") {
-            self.resident_page_action("summarize");
-            return;
-        } else if lower.contains("branch") {
-            if dial == "shadow" {
-                self.resident_log.borrow_mut().push((
-                    "Resident".into(),
-                    "Shadow: I would branch this tab. Held — dial to live to land it.".into(),
-                ));
-            } else {
-                self.apply(Command::BranchTab);
-                return;
-            }
-        } else if lower.contains("provenance") || lower.contains("verdict") {
-            let index = self.active_tab_index();
-            let url = self
-                .tabs
-                .borrow()
-                .get(index)
-                .map(|t| t.url.clone())
-                .unwrap_or_default();
-            self.resident_log.borrow_mut().push((
-                "Resident".into(),
-                format!(
-                    "Provenance for {}: source {}, verdict UNJUDGED, recorded in fenovia://provenance.",
-                    host_of(&url),
-                    url
-                ),
-            ));
-        } else {
-            // Answer from the page text: find sentences containing key words.
-            let index = self.active_tab_index();
-            let tabs = self.tabs.borrow();
-            if let Some(tab) = tabs.get(index).filter(|t| t.page == Page::Web) {
-                let log = self.resident_log.clone();
-                tab.webview.evaluate_javascript(
-                    "(document.body ? document.body.innerText : '').slice(0, 12000)",
-                    move |result| {
-                        let text = match result {
-                            Ok(JSValue::String(text)) => text,
-                            _ => String::new(),
-                        };
-                        let answer = answer_from_text(&text, &question);
-                        log.borrow_mut().push(("Resident".into(), answer));
-                    },
-                );
-            } else {
-                self.resident_log.borrow_mut().push((
-                    "Resident".into(),
-                    "Ask me about a web page, or say: go to <site>, summarize, branch, provenance.".into(),
-                ));
-            }
-        }
-        self.window.request_redraw();
-    }
 
     fn save_session(&self) {
         let session: Vec<String> = self
@@ -889,57 +714,7 @@ fn is_tracker_host(host: &str) -> bool {
         .any(|tracker| host == *tracker || host.ends_with(&format!(".{tracker}")))
 }
 
-fn summarize_text(text: &str) -> String {
-    let cleaned: Vec<&str> = text
-        .lines()
-        .map(|line| line.trim())
-        .filter(|line| line.len() > 40)
-        .collect();
-    if cleaned.is_empty() {
-        return "The page gave me no readable text to summarize.".to_string();
-    }
-    let mut summary = String::from("Summary from the page itself:\n");
-    for line in cleaned.iter().take(4) {
-        summary.push_str("• ");
-        summary.push_str(&truncate(line, 220));
-        summary.push('\n');
-    }
-    summary.trim_end().to_string()
-}
 
-fn answer_from_text(text: &str, question: &str) -> String {
-    let words: Vec<String> = question
-        .to_lowercase()
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| w.len() > 3)
-        .map(|w| w.to_string())
-        .collect();
-    let sentences: Vec<&str> = text
-        .split(['.', '\n'])
-        .map(|sentence| sentence.trim())
-        .filter(|sentence| sentence.len() > 30)
-        .collect();
-    let mut scored: Vec<(usize, &str)> = sentences
-        .iter()
-        .map(|sentence| {
-            let lower = sentence.to_lowercase();
-            let score = words.iter().filter(|w| lower.contains(w.as_str())).count();
-            (score, *sentence)
-        })
-        .filter(|(score, _)| *score > 0)
-        .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0));
-    if scored.is_empty() {
-        return "The page does not seem to answer that. Try: summarize, provenance, branch, or go to <site>.".to_string();
-    }
-    let mut answer = String::from("From the page:\n");
-    for (_, sentence) in scored.iter().take(3) {
-        answer.push_str("• ");
-        answer.push_str(&truncate(sentence, 240));
-        answer.push('\n');
-    }
-    answer.trim_end().to_string()
-}
 
 fn host_of(url: &str) -> String {
     Url::parse(url)
@@ -1071,96 +846,101 @@ enum Icon {
     History,
     Downloads,
     Shield,
-    Resident,
+    Search,
+    Star,
+    Menu,
 }
 
 fn draw_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
-    let c = rect.center();
-    let stroke = Stroke::new(1.8_f32, color);
-    let p = |dx: f32, dy: f32| Pos2::new(c.x + dx, c.y + dy);
+    // Phantom's icon paths, 24-unit grid scaled into the button.
+    let scale = 18.0 / 24.0;
+    let origin = Pos2::new(rect.center().x - 9.0, rect.center().y - 9.0);
+    let p = |x: f32, y: f32| Pos2::new(origin.x + x * scale, origin.y + y * scale);
+    let stroke = Stroke::new(1.7_f32 * scale, color);
+    let line = |points: &[(f32, f32)]| {
+        painter.add(egui::Shape::line(
+            points.iter().map(|&(x, y)| p(x, y)).collect(),
+            stroke,
+        ));
+    };
     match icon {
         Icon::Back => {
-            painter.add(egui::Shape::line(
-                vec![p(4.0, -7.0), p(-4.0, 0.0), p(4.0, 7.0)],
-                stroke,
-            ));
+            line(&[(19.0, 12.0), (5.0, 12.0)]);
+            line(&[(11.0, 6.0), (5.0, 12.0), (11.0, 18.0)]);
         },
         Icon::Forward => {
-            painter.add(egui::Shape::line(
-                vec![p(-4.0, -7.0), p(4.0, 0.0), p(-4.0, 7.0)],
-                stroke,
-            ));
+            line(&[(5.0, 12.0), (19.0, 12.0)]);
+            line(&[(13.0, 6.0), (19.0, 12.0), (13.0, 18.0)]);
         },
         Icon::Reload => {
-            let points: Vec<Pos2> = (0..=20)
+            let points: Vec<Pos2> = (0..=24)
                 .map(|i| {
-                    let a = -0.6 + (i as f32 / 20.0) * std::f32::consts::TAU * 0.82;
-                    p(7.0 * a.cos(), 7.0 * a.sin())
+                    let a = -0.9 + (i as f32 / 24.0) * std::f32::consts::TAU * 0.86;
+                    p(12.0 + 8.0 * a.cos(), 12.0 + 8.0 * a.sin())
                 })
                 .collect();
             painter.add(egui::Shape::line(points, stroke));
-            painter.add(egui::Shape::line(
-                vec![p(8.0, -8.0), p(8.0, -2.0), p(2.0, -2.0)],
-                stroke,
-            ));
+            line(&[(20.0, 4.0), (20.0, 11.0), (13.0, 11.0)]);
         },
         Icon::Home => {
-            painter.add(egui::Shape::line(
-                vec![
-                    p(-8.0, 1.0),
-                    p(0.0, -7.0),
-                    p(8.0, 1.0),
-                    p(8.0, 8.0),
-                    p(3.0, 8.0),
-                    p(3.0, 2.0),
-                    p(-3.0, 2.0),
-                    p(-3.0, 8.0),
-                    p(-8.0, 8.0),
-                    p(-8.0, 1.0),
-                ],
-                stroke,
-            ));
+            line(&[
+                (4.0, 11.0),
+                (12.0, 4.0),
+                (20.0, 11.0),
+                (20.0, 20.0),
+                (15.0, 20.0),
+                (15.0, 14.0),
+                (9.0, 14.0),
+                (9.0, 20.0),
+                (4.0, 20.0),
+                (4.0, 11.0),
+            ]);
         },
         Icon::History => {
-            painter.circle_stroke(c, 8.0, stroke);
-            painter.add(egui::Shape::line(
-                vec![p(0.0, -4.0), p(0.0, 0.0), p(3.5, 2.0)],
-                stroke,
-            ));
+            painter.circle_stroke(p(12.0, 12.0), 8.0 * scale, stroke);
+            line(&[(12.0, 8.0), (12.0, 12.0), (15.0, 14.0)]);
         },
         Icon::Downloads => {
-            painter.add(egui::Shape::line(
-                vec![p(0.0, -8.0), p(0.0, 4.0)],
-                stroke,
-            ));
-            painter.add(egui::Shape::line(
-                vec![p(-5.0, -1.0), p(0.0, 4.0), p(5.0, -1.0)],
-                stroke,
-            ));
-            painter.add(egui::Shape::line(
-                vec![p(-8.0, 8.0), p(8.0, 8.0)],
-                stroke,
-            ));
-        },
-        Icon::Resident => {
-            painter.add(egui::Shape::line(
-                vec![p(0.0, -9.0), p(2.0, -2.0), p(9.0, 0.0), p(2.0, 2.0), p(0.0, 9.0), p(-2.0, 2.0), p(-9.0, 0.0), p(-2.0, -2.0), p(0.0, -9.0)],
-                stroke,
-            ));
+            line(&[(12.0, 4.0), (12.0, 15.0)]);
+            line(&[(7.0, 10.0), (12.0, 15.0), (17.0, 10.0)]);
+            line(&[(5.0, 20.0), (19.0, 20.0)]);
         },
         Icon::Shield => {
-            painter.add(egui::Shape::line(
-                vec![
-                    p(0.0, -9.0),
-                    p(7.0, -6.0),
-                    p(7.0, 1.0),
-                    p(0.0, 9.0),
-                    p(-7.0, 1.0),
-                    p(-7.0, -6.0),
-                    p(0.0, -9.0),
-                ],
-                stroke,
-            ));
+            line(&[
+                (12.0, 3.0),
+                (5.0, 6.0),
+                (5.0, 12.0),
+                (7.0, 17.0),
+                (12.0, 21.0),
+                (17.0, 17.0),
+                (19.0, 12.0),
+                (19.0, 6.0),
+                (12.0, 3.0),
+            ]);
+        },
+        Icon::Search => {
+            painter.circle_stroke(p(11.0, 11.0), 7.0 * scale, stroke);
+            line(&[(20.0, 20.0), (16.0, 16.0)]);
+        },
+        Icon::Star => {
+            line(&[
+                (12.0, 4.0),
+                (14.4, 9.0),
+                (20.0, 9.7),
+                (16.0, 13.6),
+                (17.0, 19.0),
+                (12.0, 16.3),
+                (7.0, 19.0),
+                (8.0, 13.6),
+                (4.0, 9.7),
+                (9.6, 9.0),
+                (12.0, 4.0),
+            ]);
+        },
+        Icon::Menu => {
+            for x in [5.0, 12.0, 19.0] {
+                painter.circle_filled(p(x, 12.0), 1.6 * scale, color);
+            }
         },
     }
 }
@@ -1275,8 +1055,8 @@ impl AppState {
                                 Stroke::NONE
                             })
                             .corner_radius(CornerRadius {
-                                nw: 14,
-                                ne: 14,
+                                nw: 18,
+                                ne: 18,
                                 sw: 0,
                                 se: 0,
                             })
@@ -1291,13 +1071,13 @@ impl AppState {
                                     .to_string();
                                 let (fav_rect, _) = ui
                                     .allocate_exact_size(Vec2::new(18.0, 18.0), Sense::hover());
-                                ui.painter().circle_filled(fav_rect.center(), 9.0, VIO);
+                                ui.painter().circle_filled(fav_rect.center(), 9.0, ICE);
                                 ui.painter().text(
                                     fav_rect.center(),
                                     egui::Align2::CENTER_CENTER,
                                     initial,
                                     FontId::proportional(10.0),
-                                    TEXT,
+                                    Color32::from_rgb(6, 8, 20),
                                 );
                                 if *tab_loading {
                                     ui.spinner();
@@ -1338,7 +1118,7 @@ impl AppState {
             .frame(
                 Frame::default()
                     .fill(pal.glass)
-                    .inner_margin(Margin::symmetric(12, 7)),
+                    .inner_margin(Margin::symmetric(12, 9)),
             )
             .show_inside(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -1354,16 +1134,41 @@ impl AppState {
                     if icon_button_drawn(ui, Icon::Home, &pal, true).clicked() {
                         commands.push(Command::Home);
                     }
-                    ui.add_space(4.0);
-                    let star_color = if bookmarked { DAWN } else { pal.dim };
-                    let address_width = (ui.available_width() - 228.0).max(160.0);
-                    let field = ui.add_sized(
-                        Vec2::new(address_width, 36.0),
-                        TextEdit::singleline(&mut chrome.location)
-                            .id(Id::new("location"))
-                            .hint_text("Search or enter address")
-                            .margin(Margin::symmetric(14, 8)),
-                    );
+                    ui.add_space(6.0);
+                    let star_color = if bookmarked { DAWN } else { pal.text };
+                    let address_width = (ui.available_width() - 186.0).max(160.0);
+                    let omni = Frame::default()
+                        .fill(Color32::from_rgba_unmultiplied(0, 0, 0, 71))
+                        .stroke(Stroke::new(1.0_f32, LINE))
+                        .corner_radius(CornerRadius::same(19))
+                        .inner_margin(Margin::symmetric(15, 0))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let (search_rect, _) = ui.allocate_exact_size(
+                                    Vec2::new(18.0, 38.0),
+                                    Sense::hover(),
+                                );
+                                draw_icon(ui.painter(), search_rect, Icon::Search, pal.text);
+                                ui.add_space(9.0);
+                                let field = ui.add_sized(
+                                    Vec2::new(address_width - 90.0, 38.0),
+                                    TextEdit::singleline(&mut chrome.location)
+                                        .id(Id::new("location"))
+                                        .hint_text("Search or enter address")
+                                        .frame(Frame::default())
+                                        .margin(Margin::symmetric(0, 10)),
+                                );
+                                let (star_rect, star_response) = ui.allocate_exact_size(
+                                    Vec2::new(34.0, 38.0),
+                                    Sense::click(),
+                                );
+                                draw_icon(ui.painter(), star_rect, Icon::Star, star_color);
+                                (field, star_response)
+                            })
+                            .inner
+                        })
+                        .inner;
+                    let (field, star_response) = omni;
                     chrome.location_focused = field.has_focus();
                     if field.changed() {
                         chrome.location_dirty = true;
@@ -1371,16 +1176,10 @@ impl AppState {
                     if field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                         commands.push(Command::Navigate(chrome.location.clone()));
                     }
-                    if ui
-                        .add(
-                            Button::new(RichText::new("★").size(15.0).color(star_color))
-                                .frame(false)
-                                .min_size(Vec2::new(32.0, 32.0)),
-                        )
-                        .clicked()
-                    {
+                    if star_response.clicked() {
                         commands.push(Command::ToggleBookmark);
                     }
+                    ui.add_space(6.0);
                     if icon_button_drawn(ui, Icon::History, &pal, true).clicked() {
                         commands.push(Command::OpenPage(Page::History));
                     }
@@ -1391,10 +1190,7 @@ impl AppState {
                         chrome.shield_open = !chrome.shield_open;
                         chrome.menu_open = false;
                     }
-                    if icon_button_drawn(ui, Icon::Resident, &pal, true).clicked() {
-                        commands.push(Command::ToggleResident);
-                    }
-                    if icon_button(ui, "···", &pal, true).clicked() {
+                    if icon_button_drawn(ui, Icon::Menu, &pal, true).clicked() {
                         chrome.menu_open = !chrome.menu_open;
                         chrome.shield_open = false;
                     }
@@ -1447,11 +1243,6 @@ impl AppState {
         }
         if chrome.find_open {
             self.draw_find(ui, &pal, &mut chrome, &mut commands);
-        }
-
-        // ---- Resident panel ----
-        if chrome.resident_open {
-            self.draw_resident(ui, &pal, &mut chrome, &mut commands);
         }
 
         // ---- Content ----
@@ -1589,21 +1380,23 @@ impl AppState {
 
                 // Glass card pages: settings / history / bookmarks / downloads / about.
                 let card_width = 700.0_f32.min(rect.width() - 24.0);
-                ui.vertical_centered(|ui| {
+                ui.horizontal(|ui| {
+                    ui.add_space(((rect.width() - card_width) / 2.0 - 26.0).max(0.0));
+                    ui.vertical(|ui| {
                     ui.add_space(28.0);
                     Frame::default()
                         .fill(pal.glass)
                         .stroke(Stroke::new(1.0_f32, LINE))
-                        .corner_radius(CornerRadius::same(24))
+                        .corner_radius(CornerRadius::same(26))
                         .inner_margin(Margin::symmetric(26, 24))
                         .show(ui, |ui| {
                             ui.set_width(card_width);
                             ui.label(
                                 RichText::new(page.title())
-                                    .size(26.0)
+                                    .size(27.0)
                                     .color(pal.text),
                             );
-                            ui.add_space(10.0);
+                            ui.add_space(14.0);
                             match page {
                                 Page::Settings => {
                                     let persisted = self.persisted.borrow();
@@ -1655,6 +1448,27 @@ impl AppState {
                                                 ui.label(
                                                     RichText::new("DuckDuckGo").color(pal.dim),
                                                 );
+                                            },
+                                        );
+                                    });
+                                    ui.separator();
+                                    ui.horizontal(|ui| {
+                                        ui.vertical(|ui| {
+                                            ui.label(
+                                                RichText::new("Restore tabs on start")
+                                                    .color(pal.text),
+                                            );
+                                            ui.label(
+                                                RichText::new("Reopen your last session")
+                                                    .size(12.0)
+                                                    .color(pal.dim),
+                                            );
+                                        });
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                let mut restore = true;
+                                                ui.checkbox(&mut restore, "");
                                             },
                                         );
                                     });
@@ -1770,68 +1584,12 @@ impl AppState {
                                         ui.separator();
                                     }
                                 },
-                                Page::Provenance => {
-                                    let records = self.persisted.borrow().provenance.clone();
-                                    if records.is_empty() {
-                                        ui.label(
-                                            RichText::new(
-                                                "No provenance yet. Every page you open is recorded here with its source and verdict.",
-                                            )
-                                            .color(pal.dim),
-                                        );
-                                    }
-                                    ScrollArea::vertical()
-                                        .max_height(rect.height() - 220.0)
-                                        .show(ui, |ui| {
-                                            for record in &records {
-                                                ui.horizontal(|ui| {
-                                                    ui.vertical(|ui| {
-                                                        ui.label(
-                                                            RichText::new(&record.host)
-                                                                .color(pal.text),
-                                                        );
-                                                        ui.label(
-                                                            RichText::new(&record.url)
-                                                                .size(12.0)
-                                                                .color(pal.dim),
-                                                        );
-                                                        if !record.branch_of.is_empty() {
-                                                            ui.label(
-                                                                RichText::new(format!(
-                                                                    "⑂ branch of {}",
-                                                                    record.branch_of
-                                                                ))
-                                                                .size(12.0)
-                                                                .color(ICE),
-                                                            );
-                                                        }
-                                                    });
-                                                    ui.with_layout(
-                                                        Layout::right_to_left(Align::Center),
-                                                        |ui| {
-                                                            ui.label(
-                                                                RichText::new(&record.verdict)
-                                                                    .size(12.0)
-                                                                    .color(DAWN),
-                                                            );
-                                                            ui.label(
-                                                                RichText::new(&record.when)
-                                                                    .size(12.0)
-                                                                    .color(pal.dim),
-                                                            );
-                                                        },
-                                                    );
-                                                });
-                                                ui.separator();
-                                            }
-                                        });
-                                },
                                 Page::About => {
                                     ui.label(
                                         RichText::new(
                                             "Fenovia Browser 0.4 — the window-way out of Verdvia. \
                                              Native Rust shell, Servo engine in-process, one surface \
-                                             shared by you and the Resident.",
+                                             embedded natively in Rust.",
                                         )
                                         .color(pal.dim),
                                     );
@@ -1839,144 +1597,26 @@ impl AppState {
                                 _ => {},
                             }
                         });
+                    });
                 });
             });
     }
 
 
-    fn draw_resident(
-        &self,
-        ui: &mut egui::Ui,
-        pal: &Palette,
-        chrome: &mut Chrome,
-        commands: &mut Vec<Command>,
-    ) {
-        let dial = self.persisted.borrow().dial.clone();
-        let index = self.active_tab_index();
-        let (host, url, branch) = self
-            .tabs
-            .borrow()
-            .get(index)
-            .map(|t| (host_of(&t.url), t.url.clone(), t.branch))
-            .unwrap_or_default();
-        Panel::right("resident")
-            .exact_size(330.0)
-            .frame(
-                Frame::default()
-                    .fill(pal.glass)
-                    .stroke(Stroke::new(1.0_f32, LINE))
-                    .inner_margin(Margin::symmetric(16, 14)),
-            )
-            .show_inside(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let (logo_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(26.0, 26.0), Sense::hover());
-                    draw_logo(ui.painter(), logo_rect);
-                    ui.label(RichText::new("Resident").size(17.0).strong().color(pal.text));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new("present").size(12.0).color(ICE));
-                    });
-                });
-                ui.add_space(8.0);
-                // Autonomy dial
-                ui.horizontal(|ui| {
-                    for name in ["off", "shadow", "live"] {
-                        let selected = dial == name;
-                        let button = ui.add(
-                            Button::new(
-                                RichText::new(name.to_uppercase())
-                                    .size(12.0)
-                                    .color(if selected { TEXT } else { pal.dim }),
-                            )
-                            .fill(if selected { VIO } else { Color32::TRANSPARENT })
-                            .stroke(Stroke::new(1.0_f32, LINE))
-                            .corner_radius(CornerRadius::same(14))
-                            .min_size(Vec2::new(86.0, 30.0)),
-                        );
-                        if button.clicked() {
-                            commands.push(Command::SetDial(name.to_string()));
-                        }
-                    }
-                });
-                ui.add_space(10.0);
-                // Provenance record
-                Frame::default()
-                    .fill(Color32::from_rgba_unmultiplied(24, 28, 58, 255))
-                    .stroke(Stroke::new(1.0_f32, LINE))
-                    .corner_radius(CornerRadius::same(16))
-                    .inner_margin(Margin::symmetric(12, 10))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new("PROVENANCE")
-                                .size(11.0)
-                                .color(pal.dim),
-                        );
-                        ui.label(RichText::new(&host).size(15.0).color(pal.text));
-                        ui.label(RichText::new(truncate(&url, 44)).size(12.0).color(pal.dim));
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Verdict").size(12.0).color(pal.dim));
-                            ui.label(RichText::new("UNJUDGED").size(12.0).color(DAWN));
-                            if branch {
-                                ui.label(RichText::new("⑂ branch").size(12.0).color(ICE));
-                            }
-                        });
-                    });
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Summarize page").clicked() {
-                        commands.push(Command::Summarize);
-                    }
-                    if ui.button("⑂ Branch tab").clicked() {
-                        commands.push(Command::BranchTab);
-                    }
-                });
-                ui.add_space(10.0);
-                // Conversation
-                let log = self.resident_log.borrow().clone();
-                ScrollArea::vertical()
-                    .max_height(ui.available_height() - 96.0)
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        for (who, text) in &log {
-                            ui.label(
-                                RichText::new(who)
-                                    .size(11.0)
-                                    .color(if who == "You" { DAWN } else { ICE }),
-                            );
-                            ui.label(RichText::new(text).size(13.5).color(pal.text));
-                            ui.add_space(8.0);
-                        }
-                    });
-                ui.add_space(8.0);
-                let field = ui.add_sized(
-                    Vec2::new(ui.available_width(), 40.0),
-                    TextEdit::singleline(&mut chrome.resident_input)
-                        .id(Id::new("resident-input"))
-                        .hint_text("Ask the Resident…")
-                        .margin(Margin::symmetric(12, 10)),
-                );
-                if field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                    commands.push(Command::ResidentAsk(chrome.resident_input.clone()));
-                    chrome.resident_input.clear();
-                }
-            });
-        ui.ctx().request_repaint();
-    }
 
     fn draw_menu(&self, ui: &mut egui::Ui, pal: &Palette, commands: &mut Vec<Command>) {
         Panel::right("menu")
             .exact_size(290.0)
-            .frame(
-                Frame::default()
-                    .fill(pal.glass)
-                    .stroke(Stroke::new(1.0_f32, LINE))
-                    .inner_margin(Margin::symmetric(14, 12)),
-            )
+            .frame(Frame::default().inner_margin(Margin::symmetric(10, 6)))
             .show_inside(ui, |ui| {
-                {
-                    ui.label(RichText::new("Menu").size(15.0).strong().color(pal.text));
-                    ui.add_space(6.0);
-                    let items: [(&str, &str, Command); 14] = [
+                Frame::default()
+                    .fill(Color32::from_rgba_unmultiplied(14, 17, 38, 235))
+                    .stroke(Stroke::new(1.0_f32, LINE))
+                    .corner_radius(CornerRadius::same(20))
+                    .inner_margin(Margin::symmetric(8, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(254.0);
+                    let items: [(&str, &str, Command); 9] = [
                         ("New tab", "Alt+T", Command::NewTab),
                         (
                             "Close tab",
@@ -1990,11 +1630,6 @@ impl AppState {
                         ("Downloads", "", Command::OpenPage(Page::Downloads)),
                         ("Settings", "", Command::OpenPage(Page::Settings)),
                         ("About Fenovia", "", Command::OpenPage(Page::About)),
-                        ("Branch this tab", "Alt+B", Command::BranchTab),
-                        ("Resident panel", "Alt+R", Command::ToggleResident),
-                        ("Provenance", "", Command::OpenPage(Page::Provenance)),
-                        ("Download this page", "", Command::DownloadCurrent),
-                        ("Zoom in", "Ctrl++", Command::Zoom(1.1)),
                     ];
                     for (label, shortcut, command) in items {
                         ui.horizontal(|ui| {
@@ -2017,41 +1652,33 @@ impl AppState {
                             });
                         });
                     }
-                }
+                    });
             });
     }
 
     fn draw_shield(&self, ui: &mut egui::Ui, pal: &Palette, commands: &mut Vec<Command>) {
         Panel::right("shield")
-            .exact_size(300.0)
-            .frame(
-                Frame::default()
-                    .fill(pal.glass)
-                    .stroke(Stroke::new(1.0_f32, LINE))
-                    .inner_margin(Margin::symmetric(14, 12)),
-            )
+            .exact_size(290.0)
+            .frame(Frame::default().inner_margin(Margin::symmetric(10, 6)))
             .show_inside(ui, |ui| {
-                {
+                Frame::default()
+                    .fill(Color32::from_rgba_unmultiplied(14, 17, 38, 235))
+                    .stroke(Stroke::new(1.0_f32, LINE))
+                    .corner_radius(CornerRadius::same(20))
+                    .inner_margin(Margin::symmetric(8, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(254.0);
                     ui.label(
                         RichText::new("Privacy shield")
                             .size(15.0)
                             .strong()
                             .color(pal.text),
                     );
-                    ui.label(
-                        RichText::new(format!(
-                            "{} tracker requests blocked this session",
-                            self.blocked.get()
-                        ))
-                        .size(12.0)
-                        .color(ICE),
-                    );
-                    ui.add_space(6.0);
                     let mut persisted_guard = self.persisted.borrow_mut();
                     let persisted = &mut *persisted_guard;
                     let rows: [(&str, &mut bool); 3] = [
                         ("Block trackers", &mut persisted.shield_trackers),
-                        ("Block page cookie writes", &mut persisted.shield_cookies),
+                        ("Block third-party cookies", &mut persisted.shield_cookies),
                         ("Upgrade to HTTPS", &mut persisted.shield_https),
                     ];
                     let mut changed = false;
@@ -2070,7 +1697,7 @@ impl AppState {
                     if changed {
                         commands.push(Command::ShieldChanged);
                     }
-                }
+                    });
             });
     }
 
@@ -2082,17 +1709,16 @@ impl AppState {
         commands: &mut Vec<Command>,
     ) {
         Panel::right("find")
-            .exact_size(300.0)
-            .frame(
-                Frame::default()
-                    .fill(pal.glass)
-                    .stroke(Stroke::new(1.0_f32, LINE))
-                    .inner_margin(Margin::symmetric(14, 12)),
-            )
+            .exact_size(290.0)
+            .frame(Frame::default().inner_margin(Margin::symmetric(10, 6)))
             .show_inside(ui, |ui| {
-                {
-                    ui.label(RichText::new("Find in page").size(15.0).strong().color(pal.text));
-                    ui.add_space(6.0);
+                Frame::default()
+                    .fill(Color32::from_rgba_unmultiplied(14, 17, 38, 235))
+                    .stroke(Stroke::new(1.0_f32, LINE))
+                    .corner_radius(CornerRadius::same(20))
+                    .inner_margin(Margin::symmetric(8, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(254.0);
                     ui.horizontal(|ui| {
                         let field = ui.add_sized(
                             Vec2::new(180.0, 28.0),
@@ -2110,7 +1736,7 @@ impl AppState {
                             chrome.find_open = false;
                         }
                     });
-                }
+                    });
             });
     }
 }
@@ -2185,10 +1811,6 @@ impl ApplicationHandler<WakerEvent> for App {
             user_content,
             cookie_script: RefCell::new(None),
             blocked: Cell::new(0),
-            resident_log: Rc::new(RefCell::new(vec![(
-                "Resident".to_string(),
-                "I am here. Dial on shadow: I read the page and propose, nothing lands without live. Ask me to summarize, branch, or go somewhere.".to_string(),
-            )])),
         });
         state.apply_shield();
 
@@ -2260,13 +1882,11 @@ impl ApplicationHandler<WakerEvent> for App {
         let toolbar_height = state.chrome.borrow().toolbar_height;
         let scale = state.window.scale_factor() as f32;
         let cursor = state.cursor.get();
-        let window_width = state.window.inner_size().width as f32 / scale;
         let over_chrome = (cursor.y as f32 / scale) < toolbar_height
             || state.chrome.borrow().menu_open
             || state.chrome.borrow().shield_open
             || state.chrome.borrow().find_open
-            || (state.chrome.borrow().resident_open
-                && (cursor.x as f32 / scale) > window_width - 330.0);
+;
         let location_focused = state.chrome.borrow().location_focused;
 
         match &event {
@@ -2384,14 +2004,6 @@ impl ApplicationHandler<WakerEvent> for App {
                         },
                         WKey::Character(c) if mods.control_key() && c.as_str() == "r" => {
                             state.apply(Command::Reload);
-                            true
-                        },
-                        WKey::Character(c) if mods.alt_key() && c.as_str() == "b" => {
-                            state.apply(Command::BranchTab);
-                            true
-                        },
-                        WKey::Character(c) if mods.alt_key() && c.as_str() == "r" => {
-                            state.apply(Command::ToggleResident);
                             true
                         },
                         WKey::Character(c)

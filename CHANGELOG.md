@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.0.1 — 2026-12-21 (Phantom's design restored)
+
+Phantom: "Remove resident, keep engined and I need my design now."
+He was right — the Resident panel was Friday's addition, from a design
+he had already rejected.
+
+- Resident panel, button, dial UI, branching/provenance UI removed.
+- His design restored exactly: his icon paths, search + star inside
+  the address pill, his nine menu items, his shield rows, his settings
+  rows, floating glass popups, left-aligned page cards.
+- Engine kept: Servo embedding, shield gating, downloads, session
+  restore, zoom, persistence, packaging.
+
 ## 1.0.0 — 2026-12-21 (complete)
 
 Phantom: "Complete it fully." Every gap named at 0.4.0 closed.

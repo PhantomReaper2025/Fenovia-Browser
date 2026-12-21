@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.0.2 — 2026-12-21 (design fidelity)
+
+Phantom compared against his frames: "It doesn't look like this at
+all why, fix it now." He was right — the native port had flattened
+his design. Fixed against his screenshots:
+
+- Liquid background: vivid blue/violet/teal fields + cyan rim, clipped
+  to the content area (native approximation of his WebGL shader).
+- Logo: his exact paths, smooth gradient stroke with glow.
+- Glass search pill with icon, filled glass dials, 200px tab with
+  close at right, window controls, dark chrome over the liquid.
+
 ## 1.0.1 — 2026-12-21 (Phantom's design restored)
 
 Phantom: "Remove resident, keep engined and I need my design now."

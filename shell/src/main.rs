@@ -243,6 +243,9 @@ enum Command {
     ToggleBookmark,
     OpenPage(Page),
     ToggleTheme,
+    WindowMinimize,
+    WindowMaximize,
+    WindowClose,
     ToggleBookmarksBar,
     Find(String),
     DownloadCurrent,
@@ -264,6 +267,7 @@ struct AppState {
     user_content: Rc<UserContentManager>,
     cookie_script: RefCell<Option<Rc<UserScript>>>,
     blocked: Cell<u64>,
+    closed: Cell<bool>,
 }
 
 impl AppState {
@@ -413,6 +417,13 @@ impl AppState {
                 self.window.request_redraw();
             },
             Command::OpenPage(page) => self.navigate_active(page.address()),
+            Command::WindowMinimize => self.window.set_minimized(true),
+            Command::WindowMaximize => {
+                self.window.set_maximized(!self.window.is_maximized())
+            },
+            Command::WindowClose => {
+                self.closed.set(true);
+            },
             Command::ToggleTheme => {
                 let mut persisted = self.persisted.borrow_mut();
                 persisted.light_theme = !persisted.light_theme;
@@ -786,53 +797,116 @@ fn palette(light: bool) -> Palette {
 }
 
 /// The gradient F mark, drawn with painter strokes.
-fn draw_logo(painter: &egui::Painter, rect: Rect) {
-    let s = rect.width() / 64.0;
-    let p = |x: f32, y: f32| Pos2::new(rect.min.x + x * s, rect.min.y + y * s);
-    let width = 11.0 * s;
-    // Stem + top sweep, violet into ice into dawn.
-    let stem = [p(19.0, 55.0), p(19.0, 25.0), p(24.0, 14.0), p(37.0, 11.0)];
-    painter.add(egui::Shape::line(
-        stem.to_vec(),
-        Stroke::new(width, VIO),
-    ));
-    let sweep = [p(37.0, 11.0), p(46.0, 13.0), p(55.0, 8.0)];
-    painter.add(egui::Shape::line(
-        sweep.to_vec(),
-        Stroke::new(width, ICE),
-    ));
-    painter.circle_filled(p(55.0, 8.0), width / 2.0, DAWN);
-    // Middle bar.
-    let bar = [p(19.0, 36.0), p(30.0, 33.0), p(43.0, 33.0)];
-    painter.add(egui::Shape::line(bar.to_vec(), Stroke::new(10.0 * s, ICE)));
-    painter.circle_filled(p(52.0, 29.0), 4.5 * s, DAWN);
+fn gradient_color(t: f32) -> Color32 {
+    // Phantom's logo gradient: #7a5cff -> #22d3ff -> #ff6ad5.
+    let stops = [(122.0, 92.0, 255.0), (34.0, 211.0, 255.0), (255.0, 106.0, 213.0)];
+    let (a, b, f) = if t < 0.5 {
+        (stops[0], stops[1], t * 2.0)
+    } else {
+        (stops[1], stops[2], (t - 0.5) * 2.0)
+    };
+    Color32::from_rgb(
+        (a.0 + (b.0 - a.0) * f) as u8,
+        (a.1 + (b.1 - a.1) * f) as u8,
+        (a.2 + (b.2 - a.2) * f) as u8,
+    )
 }
 
-/// Liquid background: layered translucent color fields over ink.
+fn draw_logo(painter: &egui::Painter, rect: Rect) {
+    // His exact paths, sampled smooth with the gradient along them.
+    let s = rect.width() / 64.0;
+    let p = |x: f32, y: f32| Pos2::new(rect.min.x + x * s, rect.min.y + y * s);
+    let cubic = |a: (f32, f32), b: (f32, f32), c: (f32, f32), d: (f32, f32)| {
+        (0..=24)
+            .map(|i| {
+                let t = i as f32 / 24.0;
+                let u = 1.0 - t;
+                p(
+                    u * u * u * a.0 + 3.0 * u * u * t * b.0 + 3.0 * u * t * t * c.0 + t * t * t * d.0,
+                    u * u * u * a.1 + 3.0 * u * u * t * b.1 + 3.0 * u * t * t * c.1 + t * t * t * d.1,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut main = vec![p(19.0, 55.0), p(19.0, 25.0)];
+    main.extend(cubic((19.0, 25.0), (19.0, 13.0), (28.0, 8.0), (37.0, 11.0)));
+    main.extend(cubic((37.0, 11.0), (45.0, 14.0), (50.0, 12.0), (55.0, 8.0)));
+    let bar = cubic((19.0, 36.0), (27.0, 30.0), (33.0, 40.0), (43.0, 33.0));
+    let draw_path = |points: &[Pos2], width: f32, glow: bool, t0: f32, t1: f32| {
+        for (i, pair) in points.windows(2).enumerate() {
+            let t = t0 + (t1 - t0) * (i as f32 / points.len() as f32);
+            let color = gradient_color(t);
+            let color = if glow {
+                Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 36)
+            } else {
+                color
+            };
+            painter.line_segment([pair[0], pair[1]], Stroke::new(width, color));
+            painter.circle_filled(pair[0], width / 2.0, color);
+        }
+        if let Some(last) = points.last() {
+            painter.circle_filled(*last, width / 2.0, gradient_color(t1));
+        }
+    };
+    draw_path(&main, 17.0 * s, true, 0.0, 1.0);
+    draw_path(&bar, 16.0 * s, true, 0.3, 0.72);
+    draw_path(&main, 11.0 * s, false, 0.0, 1.0);
+    draw_path(&bar, 10.0 * s, false, 0.3, 0.72);
+    painter.circle_filled(p(52.0, 29.0), 7.0 * s, Color32::from_rgba_unmultiplied(255, 106, 213, 36));
+    painter.circle_filled(p(52.0, 29.0), 4.5 * s, gradient_color(0.85));
+}
+
+/// Liquid background: his WebGL fields — deep blue right, violet top,
+/// teal below, a cyan rim down the left.
 fn draw_liquid(painter: &egui::Painter, rect: Rect, light: bool) {
+    let painter = &painter.with_clip_rect(rect);
     let pal = palette(light);
     painter.rect_filled(rect, CornerRadius::ZERO, pal.ink);
-    let blobs: [(f32, f32, f32, Color32); 5] = [
-        (0.78, 0.18, 0.55, Color32::from_rgba_unmultiplied(88, 52, 220, 84)),
-        (0.92, 0.55, 0.48, Color32::from_rgba_unmultiplied(30, 80, 230, 74)),
-        (0.55, 0.95, 0.50, Color32::from_rgba_unmultiplied(0, 130, 160, 64)),
-        (0.08, 0.75, 0.42, Color32::from_rgba_unmultiplied(130, 50, 220, 54)),
-        (0.30, 0.10, 0.36, Color32::from_rgba_unmultiplied(20, 60, 170, 58)),
+    let fields: [(f32, f32, f32, (u8, u8, u8), u8); 6] = [
+        (0.98, 0.42, 0.58, (24, 46, 196), 128),
+        (0.74, 0.10, 0.52, (62, 28, 168), 118),
+        (0.52, 1.08, 0.58, (0, 92, 124), 112),
+        (0.98, 1.08, 0.42, (96, 26, 150), 92),
+        (0.16, 0.98, 0.42, (0, 70, 108), 84),
+        (0.42, 0.52, 0.48, (24, 34, 132), 64),
     ];
-    for (fx, fy, fr, color) in blobs {
+    for (fx, fy, fr, (r, g, b), peak) in fields {
         let center = Pos2::new(
             rect.min.x + rect.width() * fx,
             rect.min.y + rect.height() * fy,
         );
         let radius = rect.width().max(rect.height()) * fr;
-        for i in (1..=8).rev() {
-            let alpha = (color.a() as u16 * (9 - i) / 8) as u8;
+        for i in (1..=48).rev() {
+            let f = i as f32 / 48.0;
+            let alpha = (peak as f32 * (1.0 - f) * (1.0 - f)) as u8;
             painter.circle_filled(
                 center,
-                radius * i as f32 / 8.0,
-                Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha),
+                radius * f,
+                Color32::from_rgba_unmultiplied(r, g, b, alpha),
             );
         }
+    }
+    // Cyan rim streak, left side.
+    let rim: Vec<Pos2> = (0..=32)
+        .map(|i| {
+            let t = i as f32 / 32.0;
+            Pos2::new(
+                rect.min.x + rect.width() * (0.10 + 0.10 * (t * 2.6).sin()),
+                rect.min.y + rect.height() * t,
+            )
+        })
+        .collect();
+    for point in &rim {
+        painter.circle_filled(
+            *point,
+            34.0,
+            Color32::from_rgba_unmultiplied(40, 170, 230, 6),
+        );
+        painter.circle_filled(
+            *point,
+            10.0,
+            Color32::from_rgba_unmultiplied(70, 195, 245, 10),
+        );
     }
 }
 
@@ -1035,7 +1109,7 @@ impl AppState {
         let strip = Panel::top("tabstrip")
             .frame(
                 Frame::default()
-                    .fill(pal.ink)
+                    .fill(Color32::from_rgb(7, 8, 18))
                     .inner_margin(Margin::symmetric(12, 6)),
             )
             .show_inside(ui, |ui| {
@@ -1062,6 +1136,7 @@ impl AppState {
                             })
                             .inner_margin(Margin::symmetric(12, 8));
                         frame.show(ui, |ui| {
+                            ui.set_width(200.0);
                             ui.horizontal(|ui| {
                                 let initial = title
                                     .chars()
@@ -1095,21 +1170,34 @@ impl AppState {
                                 if label.clicked() {
                                     commands.push(Command::ActivateTab(index));
                                 }
-                                if ui
-                                    .add(
-                                        Button::new(RichText::new("×").color(pal.dim))
-                                            .frame(false),
-                                    )
-                                    .clicked()
-                                {
-                                    commands.push(Command::CloseTab(index));
-                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui
+                                        .add(
+                                            Button::new(RichText::new("×").color(pal.dim))
+                                                .frame(false),
+                                        )
+                                        .clicked()
+                                    {
+                                        commands.push(Command::CloseTab(index));
+                                    }
+                                });
                             });
                         });
                     }
                     if icon_button(ui, "+", &pal, true).clicked() {
                         commands.push(Command::NewTab);
                     }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if icon_button(ui, "×", &pal, true).clicked() {
+                            commands.push(Command::WindowClose);
+                        }
+                        if icon_button(ui, "▢", &pal, true).clicked() {
+                            commands.push(Command::WindowMaximize);
+                        }
+                        if icon_button(ui, "–", &pal, true).clicked() {
+                            commands.push(Command::WindowMinimize);
+                        }
+                    });
                 });
             });
 
@@ -1117,7 +1205,7 @@ impl AppState {
         let toolbar = Panel::top("toolbar")
             .frame(
                 Frame::default()
-                    .fill(pal.glass)
+                    .fill(Color32::from_rgb(13, 15, 34))
                     .inner_margin(Margin::symmetric(12, 9)),
             )
             .show_inside(ui, |ui| {
@@ -1203,7 +1291,7 @@ impl AppState {
             let marks = Panel::top("marks")
                 .frame(
                     Frame::default()
-                        .fill(pal.glass)
+                        .fill(Color32::from_rgb(13, 15, 34))
                         .stroke(Stroke::new(1.0_f32, LINE))
                         .inner_margin(Margin::symmetric(12, 4)),
                 )
@@ -1327,19 +1415,45 @@ impl AppState {
                         draw_logo(ui.painter(), logo_rect);
                         ui.label(
                             RichText::new("Fenovia")
-                                .size(58.0)
+                                .size(62.0)
                                 .strong()
                                 .color(pal.text),
                         );
                         ui.label(RichText::new(date_line()).size(14.0).color(pal.dim));
                         ui.add_space(22.0);
-                        let search = ui.add_sized(
-                            Vec2::new(560.0_f32.min(rect.width() - 40.0), 54.0),
-                            TextEdit::singleline(&mut chrome.search_text)
-                                .id(Id::new("bigsearch"))
-                                .hint_text("Search the web")
-                                .margin(Margin::symmetric(20, 14)),
-                        );
+                        let search_width = 580.0_f32.min(rect.width() - 40.0);
+                        let search = ui.horizontal(|ui| {
+                            ui.add_space(((rect.width() - search_width) / 2.0).max(0.0));
+                        Frame::default()
+                            .fill(Color32::from_rgba_unmultiplied(14, 17, 36, 140))
+                            .stroke(Stroke::new(1.0_f32, LINE))
+                            .corner_radius(CornerRadius::same(29))
+                            .inner_margin(Margin::symmetric(22, 0))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    let (icon_rect, _) = ui.allocate_exact_size(
+                                        Vec2::new(18.0, 58.0),
+                                        Sense::hover(),
+                                    );
+                                    draw_icon(ui.painter(), icon_rect, Icon::Search, pal.text);
+                                    ui.add_space(12.0);
+                                    ui.add_sized(
+                                        Vec2::new(
+                                            search_width - 74.0,
+                                            58.0,
+                                        ),
+                                        TextEdit::singleline(&mut chrome.search_text)
+                                            .id(Id::new("bigsearch"))
+                                            .hint_text("Search the web")
+                                            .frame(Frame::default())
+                                            .margin(Margin::symmetric(0, 18)),
+                                    )
+                                })
+                                .inner
+                            })
+                            .inner
+                        })
+                        .inner;
                         if search.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                             commands.push(Command::Navigate(chrome.search_text.clone()));
                             chrome.search_text.clear();
@@ -1362,7 +1476,7 @@ impl AppState {
                                         Button::new(
                                             RichText::new(initial).size(21.0).color(pal.text),
                                         )
-                                        .fill(pal.glass)
+                                        .fill(Color32::from_rgba_unmultiplied(14, 17, 36, 165))
                                         .stroke(Stroke::new(1.0_f32, LINE))
                                         .corner_radius(CornerRadius::same(28)),
                                     );
@@ -1811,6 +1925,7 @@ impl ApplicationHandler<WakerEvent> for App {
             user_content,
             cookie_script: RefCell::new(None),
             blocked: Cell::new(0),
+            closed: Cell::new(false),
         });
         state.apply_shield();
 
@@ -1864,6 +1979,10 @@ impl ApplicationHandler<WakerEvent> for App {
         event: WindowEvent,
     ) {
         let App::Running(state) = self else { return };
+        if state.closed.get() {
+            event_loop.exit();
+            return;
+        }
         state.servo.spin_event_loop();
 
         if let WindowEvent::Resized(new_size) = event {

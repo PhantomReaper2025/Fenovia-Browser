@@ -18,26 +18,27 @@ Fenovia is its window.
 ## Engine
 
 Fenovia renders with **[Servo](https://github.com/servo/servo)**, the
-independent, Rust-native web engine — not Chromium, not WebKit. The engine
-runs as a separate process across a typed boundary: the untrusted web stays
-on the far side, and what crosses into the interface is the rendered page.
-The Fenovia window itself is Servo showing the interface.
+independent, Rust-native web engine — not Chromium, not WebKit. Servo 0.9
+runs **in-process** in the Rust shell (the crates.io `servo` crate): pages
+paint offscreen by the engine, and the native egui chrome frames them in
+the same window. Servo is MPL-2.0; Fenovia's own code is MIT.
 
-Pinned engine: **Servo v0.9.0** (x86_64 Linux), fetched and checksum-verified
-by `scripts/fetch-servo.sh`. Servo is MPL-2.0; Fenovia's own code is MIT.
-
-## Status — v1.0.1, Phantom's design, engine complete
+## Status — Phantom's design, ported pixel-for-pixel
 
 Working today, on the build VM, all Rust:
 
-- **Browser**: tabs (branch with Alt+B), address bar with search,
+- **Interface**: Phantom's `ui/index.html` design ported value-for-value
+  to native egui — his WebGL liquid shader, embedded Outfit, sliding
+  blob tabs, exact dark/light tokens, floating menu/shield/find pops,
+  <700px responsive rules. The screenshots below are the running native UI.
+- **Browser**: tabs, address bar with search,
   back/forward/reload/home, bookmarks bar + star, menu, find in page,
-  zoom, loading indicator, session restore, dark/light
+  zoom, loading sweep, session restore, dark/light
 - **Shield that gates**: tracker requests blocked at the network layer
   and counted, page cookie writes blocked, HTTP→HTTPS upgrade
 - **Downloads**: real fetches to ~/Downloads with records
 - **Internal pages**: new tab, settings, history, bookmarks, downloads,
-  about, provenance
+  about
 - **Persistence**: everything in `~/.config/fenovia/state.json`
 - **Packaging**: `flake.nix` for Verdvia/NixOS, desktop entry, icon,
   `packaging/install.sh`
@@ -76,20 +77,28 @@ the build VM). Requirements: Rust stable, a display.
 ## Layout
 
 ```
-shell/                 native Rust shell embedding Servo (the browser)
-ui/index.html          Phantom's interface design (source of the native chrome)
+shell/src/main.rs      Servo embedding, window/input, chrome + internal pages
+shell/src/theme.rs     design tokens, Outfit loading, painting helpers
+shell/src/icons.rs     chrome icons traced from ui/index.html's SVGs
+shell/src/liquid.rs    the liquid background (glow port of the WebGL shader)
+shell/assets/          Outfit 400/500/600/700, embedded at build time
+ui/index.html          Phantom's interface design (the spec the chrome implements)
 ui/logo.svg            the Fenovia mark
-scripts/fetch-servo.sh pinned engine fetch + checksum verification
+scripts/fetch-servo.sh legacy pinned Servo binary fetch (pre-native shell)
+packaging/fenovia.png  app icon rendered from ui/logo.svg (512x512, transparent)
 docs/ARCHITECTURE.md   the boundary and where this goes
-docs/native-newtab.png native new tab page, captured from the window
-docs/native.png        native window on example.org after address-bar navigation
-screenshots/           interface design shots (new tab, settings, light, shield)
+docs/native-*.png      Fenovia running: new tab, settings, light+menu, shield
+screenshots/           Phantom's design reference frames, matched against above
 ```
 
-![New tab](screenshots/01-new-tab.png)
-![Settings](screenshots/02-settings.png)
-![Light theme with menu](screenshots/03-light-menu.png)
-![Privacy shield](screenshots/04-shield.png)
+Captured from the running native UI at 1280×800 (liquid field frozen
+for the capture); `screenshots/` holds the original design frames they
+were matched against.
+
+![New tab, native](docs/native-newtab.png)
+![Settings, native](docs/native-settings.png)
+![Light theme with menu, native](docs/native-light-menu.png)
+![Privacy shield, native](docs/native-shield.png)
 
 ## Roadmap
 

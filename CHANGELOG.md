@@ -1,5 +1,33 @@
 # Changelog
 
+## Unreleased — pixel-for-pixel native UI
+
+Phantom: "check ui folder... I need that for the browser in rust...
+pixel for pixel." The egui chrome had the right palette and the
+wrong everything else. Rebuilt against `ui/index.html` value-for-value:
+
+- Liquid background is now his WebGL shader itself, ported to a glow
+  PaintCallback (pointer ripple, same time base, light-theme
+  invert+hue-rotate at .45) — was static painted blobs.
+- Full dark/light token set (strip, omni, pop, selects), Outfit
+  embedded at 400/500/600/700, text inputs vertically centred.
+- Sliding blob tab (ears, .45s cubic-bezier(.3,1.5,.5,1)), omni
+  focus glow + loading sweep, floating 270px menu/shield pops and
+  the find pill — were full-height side panels at the wrong width.
+- New-tab hero (float animation, clamp() wordmark, tabular clock),
+  blob-radius dials, glass page cards with his .item rows, custom
+  violet checkboxes/selects, <700px responsive rules, and every
+  icon traced from his SVG paths including window controls.
+- Popups use their .92 background; glass shadows softened so the
+  light theme doesn't band.
+- Packaging icon regenerated from `ui/logo.svg`: 512×512 with a
+  transparent background (was a stale redraw on an opaque ink square).
+- `docs/` screenshots recaptured from the running native UI (new
+  tab, settings, light+menu, shield); `screenshots/` remain the
+  design reference frames.
+- Chrome state is snapshotted per frame: the old menu/shield code
+  borrowed Chrome mutably across clicks and could panic.
+
 ## 1.0.2 — 2026-12-21 (design fidelity)
 
 Phantom compared against his frames: "It doesn't look like this at

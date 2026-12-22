@@ -10,7 +10,10 @@
 //! (ports/servoshell/desktop, MPL-2.0): Servo paints into an offscreen
 //! context, egui blits it under the chrome. See NOTICE.md.
 
+mod icons;
 mod keyutils;
+mod liquid;
+mod theme;
 
 use std::cell::{Cell, RefCell};
 use std::error::Error;
@@ -19,20 +22,24 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use egui::{
-    Align, Button, Color32, CornerRadius, FontId, Frame, Id, Key, LayerId, Layout, Margin,
-    Order, PaintCallback, Panel, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, TextEdit,
-    Vec2,
+    Align, Align2, Color32, CornerRadius, Frame, Id, Key, LayerId, Order, PaintCallback, Painter,
+    Pos2, Rect, Sense, Shape, Stroke, TextEdit, Vec2,
 };
 use egui_glow::{CallbackFn, EguiGlow};
 use euclid::{Point2D, Scale, Size2D};
+use icons::{draw_icon, Icon};
 use serde::{Deserialize, Serialize};
 use servo::{
-    DeviceIndependentPixel, DevicePixel, DevicePoint, EventLoopWaker, InputEvent, Modifiers,
-    MouseButton as ServoMouseButton, MouseButtonAction, MouseButtonEvent,
-    JSValue, LoadStatus, MouseLeftViewportEvent, MouseMoveEvent, OffscreenRenderingContext,
-    RenderingContext, Servo, ServoBuilder, UserContentManager, UserScript, WebResourceLoad,
-    WebResourceResponse, WebView, WebViewBuilder, WheelDelta, WheelEvent, WheelMode,
-    WindowRenderingContext,
+    DeviceIndependentPixel, DevicePixel, DevicePoint, EventLoopWaker, InputEvent, JSValue,
+    LoadStatus, Modifiers, MouseButton as ServoMouseButton, MouseButtonAction, MouseButtonEvent,
+    MouseLeftViewportEvent, MouseMoveEvent, OffscreenRenderingContext, RenderingContext, Servo,
+    ServoBuilder, UserContentManager, UserScript, WebResourceLoad, WebResourceResponse, WebView,
+    WebViewBuilder, WheelDelta, WheelEvent, WheelMode, WindowRenderingContext,
+};
+use theme::{
+    bezier_blob, blob_points, centred_text, draw_favicon, draw_logo, fit_text, focus_glow,
+    glass_shadow, gradient_color, inset_highlight, left_text, lerp_color, measure, outfit, palette,
+    rounded_fill, rounded_stroke, with_alpha, Palette,
 };
 use url::Url;
 use winit::application::ApplicationHandler;
@@ -42,20 +49,6 @@ use winit::event_loop::EventLoop;
 use winit::keyboard::ModifiersState;
 use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use winit::window::Window;
-
-// Phantom's liquid-glass palette (ui/index.html).
-const INK: Color32 = Color32::from_rgb(4, 5, 11);
-const GLASS: Color32 = Color32::from_rgba_premultiplied(14, 17, 36, 200);
-const RAISE: Color32 = Color32::from_rgba_premultiplied(120, 140, 255, 31);
-const LINE: Color32 = Color32::from_rgba_premultiplied(160, 180, 255, 41);
-const TEXT: Color32 = Color32::from_rgb(238, 241, 255);
-const DIM: Color32 = Color32::from_rgb(154, 163, 204);
-const ICE: Color32 = Color32::from_rgb(66, 220, 255);
-const DAWN: Color32 = Color32::from_rgb(255, 106, 213);
-const VIO: Color32 = Color32::from_rgb(122, 92, 255);
-const LIGHT_INK: Color32 = Color32::from_rgb(238, 240, 255);
-const LIGHT_TEXT: Color32 = Color32::from_rgb(20, 22, 58);
-const LIGHT_DIM: Color32 = Color32::from_rgb(85, 91, 136);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Page {
@@ -218,7 +211,7 @@ fn save_persisted(state: &Persisted) {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Chrome {
     location: String,
     location_dirty: bool,
@@ -229,6 +222,16 @@ struct Chrome {
     shield_open: bool,
     find_open: bool,
     toolbar_height: f32,
+    /// Displayed blob (x, width) and its in-flight slide animation
+    /// (from, to, start) — .45s cubic-bezier(.3,1.5,.5,1).
+    blob_rect: Option<(f32, f32)>,
+    blob_anim: Option<((f32, f32), (f32, f32), std::time::Instant)>,
+    /// Omni loading sweep start (.sweep.go, .8s).
+    sweep_start: Option<std::time::Instant>,
+    restore_tabs: bool,
+    /// Internal-page scroll (the design scrolls #view).
+    page_scroll: f32,
+    page_content_h: f32,
 }
 
 enum Command {
@@ -276,6 +279,10 @@ impl AppState {
         self.active.get().min(len.saturating_sub(1))
     }
 
+    fn kick_sweep(&self) {
+        self.chrome.borrow_mut().sweep_start = Some(std::time::Instant::now());
+    }
+
     fn new_tab(&self, page: Page, url: Option<Url>) {
         let target = url.unwrap_or_else(|| Url::parse("about:blank").unwrap());
         let webview = WebViewBuilder::new(&self.servo, self.offscreen.clone())
@@ -298,6 +305,11 @@ impl AppState {
             zoom: 1.0,
         });
         self.active.set(self.tabs.borrow().len() - 1);
+        {
+            let mut c = self.chrome.borrow_mut();
+            c.page_scroll = 0.0;
+            c.sweep_start = Some(std::time::Instant::now());
+        }
         self.sync_chrome_location();
         self.window.request_redraw();
     }
@@ -355,7 +367,14 @@ impl AppState {
             drop(tabs);
             self.record_provenance(&address, "");
         }
-        self.chrome.borrow_mut().location_dirty = false;
+        {
+            let mut c = self.chrome.borrow_mut();
+            c.location_dirty = false;
+            c.page_scroll = 0.0;
+            c.menu_open = false;
+            c.shield_open = false;
+            c.sweep_start = Some(std::time::Instant::now());
+        }
         self.sync_chrome_location();
         self.window.request_redraw();
     }
@@ -378,24 +397,31 @@ impl AppState {
                     self.sync_chrome_location();
                 }
                 self.window.request_redraw();
-            },
+            }
             Command::ActivateTab(index) => {
                 self.active.set(index);
                 self.chrome.borrow_mut().location_dirty = false;
                 self.sync_chrome_location();
                 self.window.request_redraw();
-            },
-            Command::Back => { self.with_active_webview(|w| w.go_back(1)); },
-            Command::Forward => { self.with_active_webview(|w| w.go_forward(1)); },
+            }
+            Command::Back => {
+                self.kick_sweep();
+                self.with_active_webview(|w| w.go_back(1));
+            }
+            Command::Forward => {
+                self.kick_sweep();
+                self.with_active_webview(|w| w.go_forward(1));
+            }
             Command::Reload => {
                 let index = self.active_tab_index();
                 let page = self.tabs.borrow().get(index).map(|t| t.page);
                 if page == Some(Page::Web) {
+                    self.kick_sweep();
                     self.with_active_webview(|w| w.reload());
                 } else {
                     self.window.request_redraw();
                 }
-            },
+            }
             Command::Home => self.navigate_active("fenovia://newtab"),
             Command::ToggleBookmark => {
                 let index = self.active_tab_index();
@@ -415,27 +441,25 @@ impl AppState {
                     save_persisted(&persisted);
                 }
                 self.window.request_redraw();
-            },
+            }
             Command::OpenPage(page) => self.navigate_active(page.address()),
             Command::WindowMinimize => self.window.set_minimized(true),
-            Command::WindowMaximize => {
-                self.window.set_maximized(!self.window.is_maximized())
-            },
+            Command::WindowMaximize => self.window.set_maximized(!self.window.is_maximized()),
             Command::WindowClose => {
                 self.closed.set(true);
-            },
+            }
             Command::ToggleTheme => {
                 let mut persisted = self.persisted.borrow_mut();
                 persisted.light_theme = !persisted.light_theme;
                 save_persisted(&persisted);
                 self.window.request_redraw();
-            },
+            }
             Command::ToggleBookmarksBar => {
                 let mut persisted = self.persisted.borrow_mut();
                 persisted.show_bookmarks_bar = !persisted.show_bookmarks_bar;
                 save_persisted(&persisted);
                 self.window.request_redraw();
-            },
+            }
             Command::Find(text) => {
                 if !text.is_empty() {
                     let script = format!(
@@ -448,7 +472,7 @@ impl AppState {
                         tab.webview.evaluate_javascript(script, |_| {});
                     }
                 }
-            },
+            }
             Command::DownloadCurrent => {
                 let index = self.active_tab_index();
                 let url = self
@@ -461,30 +485,26 @@ impl AppState {
                     self.start_download(&url);
                     self.navigate_active("fenovia://downloads");
                 }
-            },
+            }
             Command::Zoom(factor) => {
                 let index = self.active_tab_index();
                 let mut tabs = self.tabs.borrow_mut();
                 if let Some(tab) = tabs.get_mut(index) {
                     tab.zoom = (tab.zoom * factor).clamp(0.3, 3.0);
                     let zoom = tab.zoom;
-                    tab.webview.evaluate_javascript(
-                        format!("document.body.style.zoom = {zoom}"),
-                        |_| {},
-                    );
+                    tab.webview
+                        .evaluate_javascript(format!("document.body.style.zoom = {zoom}"), |_| {});
                 }
                 self.window.request_redraw();
-            },
+            }
             Command::ShieldChanged => {
                 save_persisted(&self.persisted.borrow());
                 self.apply_shield();
                 self.window.request_redraw();
-            },
+            }
         }
         self.save_session();
     }
-
-
 
     fn save_session(&self) {
         let session: Vec<String> = self
@@ -571,8 +591,7 @@ impl AppState {
             let agent: ureq::Agent = builder.build().into();
             let result = agent.get(&url_owned).call().and_then(|mut response| {
                 let mut body = response.body_mut().as_reader();
-                let mut file = std::fs::File::create(&path)
-                    .map_err(|e| ureq::Error::Io(e))?;
+                let mut file = std::fs::File::create(&path).map_err(|e| ureq::Error::Io(e))?;
                 std::io::copy(&mut body, &mut file).map_err(ureq::Error::Io)
             });
             // Record outcome back into state.json.
@@ -586,10 +605,10 @@ impl AppState {
                     Ok(size) => {
                         record.size = size;
                         record.status = "complete".to_string();
-                    },
+                    }
                     Err(error) => {
                         record.status = format!("failed: {error}");
-                    },
+                    }
                 }
             }
             save_persisted(&persisted);
@@ -694,29 +713,59 @@ impl servo::WebViewDelegate for Delegate {
     }
 }
 
-
 fn is_download_url(url: &str) -> bool {
     let path = url.split('?').next().unwrap_or(url).to_lowercase();
     [
-        ".zip", ".tar.gz", ".tgz", ".gz", ".xz", ".7z", ".rar", ".pdf", ".dmg", ".exe",
-        ".msi", ".deb", ".rpm", ".iso", ".img", ".apk", ".mp4", ".mp3", ".mov", ".epub",
+        ".zip", ".tar.gz", ".tgz", ".gz", ".xz", ".7z", ".rar", ".pdf", ".dmg", ".exe", ".msi",
+        ".deb", ".rpm", ".iso", ".img", ".apk", ".mp4", ".mp3", ".mov", ".epub",
     ]
     .iter()
     .any(|ext| path.ends_with(ext))
 }
 
 const TRACKER_HOSTS: &[&str] = &[
-    "google-analytics.com", "googletagmanager.com", "doubleclick.net",
-    "googlesyndication.com", "googleadservices.com", "facebook.net",
-    "connect.facebook.net", "analytics.twitter.com", "ads-twitter.com",
-    "hotjar.com", "clarity.ms", "mixpanel.com", "segment.io", "segment.com",
-    "amplitude.com", "fullstory.com", "mouseflow.com", "crazyegg.com",
-    "optimizely.com", "quantserve.com", "scorecardresearch.com",
-    "adnxs.com", "criteo.com", "taboola.com", "outbrain.com",
-    "amazon-adsystem.com", "adsrvr.org", "pubmatic.com", "rubiconproject.com",
-    "openx.net", "smartadserver.com", "teads.tv", "yieldmo.com",
-    "matomo.cloud", "plausible.io", "newrelic.com", "nr-data.net",
-    "sentry.io", "bugsnag.com", "logrocket.com", "heap.io", "kissmetrics.com",
+    "google-analytics.com",
+    "googletagmanager.com",
+    "doubleclick.net",
+    "googlesyndication.com",
+    "googleadservices.com",
+    "facebook.net",
+    "connect.facebook.net",
+    "analytics.twitter.com",
+    "ads-twitter.com",
+    "hotjar.com",
+    "clarity.ms",
+    "mixpanel.com",
+    "segment.io",
+    "segment.com",
+    "amplitude.com",
+    "fullstory.com",
+    "mouseflow.com",
+    "crazyegg.com",
+    "optimizely.com",
+    "quantserve.com",
+    "scorecardresearch.com",
+    "adnxs.com",
+    "criteo.com",
+    "taboola.com",
+    "outbrain.com",
+    "amazon-adsystem.com",
+    "adsrvr.org",
+    "pubmatic.com",
+    "rubiconproject.com",
+    "openx.net",
+    "smartadserver.com",
+    "teads.tv",
+    "yieldmo.com",
+    "matomo.cloud",
+    "plausible.io",
+    "newrelic.com",
+    "nr-data.net",
+    "sentry.io",
+    "bugsnag.com",
+    "logrocket.com",
+    "heap.io",
+    "kissmetrics.com",
 ];
 
 fn is_tracker_host(host: &str) -> bool {
@@ -725,12 +774,13 @@ fn is_tracker_host(host: &str) -> bool {
         .any(|tracker| host == *tracker || host.ends_with(&format!(".{tracker}")))
 }
 
-
-
 fn host_of(url: &str) -> String {
     Url::parse(url)
         .ok()
-        .and_then(|u| u.host_str().map(|h| h.trim_start_matches("www.").to_string()))
+        .and_then(|u| {
+            u.host_str()
+                .map(|h| h.trim_start_matches("www.").to_string())
+        })
         .unwrap_or_else(|| url.to_string())
 }
 
@@ -771,279 +821,131 @@ fn date_line() -> String {
     }
 }
 
-struct Palette {
-    ink: Color32,
-    glass: Color32,
-    text: Color32,
-    dim: Color32,
-}
-
-fn palette(light: bool) -> Palette {
-    if light {
-        Palette {
-            ink: LIGHT_INK,
-            glass: Color32::from_rgba_premultiplied(255, 255, 255, 200),
-            text: LIGHT_TEXT,
-            dim: LIGHT_DIM,
-        }
-    } else {
-        Palette {
-            ink: INK,
-            glass: GLASS,
-            text: TEXT,
-            dim: DIM,
-        }
-    }
-}
-
-/// The gradient F mark, drawn with painter strokes.
-fn gradient_color(t: f32) -> Color32 {
-    // Phantom's logo gradient: #7a5cff -> #22d3ff -> #ff6ad5.
-    let stops = [(122.0, 92.0, 255.0), (34.0, 211.0, 255.0), (255.0, 106.0, 213.0)];
-    let (a, b, f) = if t < 0.5 {
-        (stops[0], stops[1], t * 2.0)
-    } else {
-        (stops[1], stops[2], (t - 0.5) * 2.0)
-    };
-    Color32::from_rgb(
-        (a.0 + (b.0 - a.0) * f) as u8,
-        (a.1 + (b.1 - a.1) * f) as u8,
-        (a.2 + (b.2 - a.2) * f) as u8,
-    )
-}
-
-fn draw_logo(painter: &egui::Painter, rect: Rect) {
-    // His exact paths, sampled smooth with the gradient along them.
-    let s = rect.width() / 64.0;
-    let p = |x: f32, y: f32| Pos2::new(rect.min.x + x * s, rect.min.y + y * s);
-    let cubic = |a: (f32, f32), b: (f32, f32), c: (f32, f32), d: (f32, f32)| {
-        (0..=24)
-            .map(|i| {
-                let t = i as f32 / 24.0;
-                let u = 1.0 - t;
-                p(
-                    u * u * u * a.0 + 3.0 * u * u * t * b.0 + 3.0 * u * t * t * c.0 + t * t * t * d.0,
-                    u * u * u * a.1 + 3.0 * u * u * t * b.1 + 3.0 * u * t * t * c.1 + t * t * t * d.1,
-                )
-            })
-            .collect::<Vec<_>>()
-    };
-    let mut main = vec![p(19.0, 55.0), p(19.0, 25.0)];
-    main.extend(cubic((19.0, 25.0), (19.0, 13.0), (28.0, 8.0), (37.0, 11.0)));
-    main.extend(cubic((37.0, 11.0), (45.0, 14.0), (50.0, 12.0), (55.0, 8.0)));
-    let bar = cubic((19.0, 36.0), (27.0, 30.0), (33.0, 40.0), (43.0, 33.0));
-    let draw_path = |points: &[Pos2], width: f32, glow: bool, t0: f32, t1: f32| {
-        for (i, pair) in points.windows(2).enumerate() {
-            let t = t0 + (t1 - t0) * (i as f32 / points.len() as f32);
-            let color = gradient_color(t);
-            let color = if glow {
-                Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 36)
-            } else {
-                color
-            };
-            painter.line_segment([pair[0], pair[1]], Stroke::new(width, color));
-            painter.circle_filled(pair[0], width / 2.0, color);
-        }
-        if let Some(last) = points.last() {
-            painter.circle_filled(*last, width / 2.0, gradient_color(t1));
-        }
-    };
-    draw_path(&main, 17.0 * s, true, 0.0, 1.0);
-    draw_path(&bar, 16.0 * s, true, 0.3, 0.72);
-    draw_path(&main, 11.0 * s, false, 0.0, 1.0);
-    draw_path(&bar, 10.0 * s, false, 0.3, 0.72);
-    painter.circle_filled(p(52.0, 29.0), 7.0 * s, Color32::from_rgba_unmultiplied(255, 106, 213, 36));
-    painter.circle_filled(p(52.0, 29.0), 4.5 * s, gradient_color(0.85));
-}
-
-/// Liquid background: his WebGL fields — deep blue right, violet top,
-/// teal below, a cyan rim down the left.
-fn draw_liquid(painter: &egui::Painter, rect: Rect, light: bool) {
-    let painter = &painter.with_clip_rect(rect);
-    let pal = palette(light);
-    painter.rect_filled(rect, CornerRadius::ZERO, pal.ink);
-    let fields: [(f32, f32, f32, (u8, u8, u8), u8); 6] = [
-        (0.98, 0.42, 0.58, (24, 46, 196), 128),
-        (0.74, 0.10, 0.52, (62, 28, 168), 118),
-        (0.52, 1.08, 0.58, (0, 92, 124), 112),
-        (0.98, 1.08, 0.42, (96, 26, 150), 92),
-        (0.16, 0.98, 0.42, (0, 70, 108), 84),
-        (0.42, 0.52, 0.48, (24, 34, 132), 64),
-    ];
-    for (fx, fy, fr, (r, g, b), peak) in fields {
-        let center = Pos2::new(
-            rect.min.x + rect.width() * fx,
-            rect.min.y + rect.height() * fy,
-        );
-        let radius = rect.width().max(rect.height()) * fr;
-        for i in (1..=48).rev() {
-            let f = i as f32 / 48.0;
-            let alpha = (peak as f32 * (1.0 - f) * (1.0 - f)) as u8;
-            painter.circle_filled(
-                center,
-                radius * f,
-                Color32::from_rgba_unmultiplied(r, g, b, alpha),
-            );
-        }
-    }
-    // Cyan rim streak, left side.
-    let rim: Vec<Pos2> = (0..=32)
-        .map(|i| {
-            let t = i as f32 / 32.0;
-            Pos2::new(
-                rect.min.x + rect.width() * (0.10 + 0.10 * (t * 2.6).sin()),
-                rect.min.y + rect.height() * t,
-            )
-        })
-        .collect();
-    for point in &rim {
+/// `.ib`: a 34px circular chrome button. Hover raises it
+/// (`background:var(--raise)` + inset top highlight); disabled buttons
+/// sit at `opacity:.32`.
+fn ib_button(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    pal: &Palette,
+    icon: Icon,
+    enabled: bool,
+    icon_size: f32,
+) -> egui::Response {
+    let response = ui.allocate_rect(rect, Sense::click());
+    let painter = ui.painter();
+    let hover_fade = ui.ctx().animate_bool_with_time(
+        Id::new(("ib-hover", rect.min.x as i32, rect.min.y as i32)),
+        response.hovered() && enabled,
+        0.2,
+    );
+    if hover_fade > 0.01 {
         painter.circle_filled(
-            *point,
-            34.0,
-            Color32::from_rgba_unmultiplied(40, 170, 230, 6),
+            rect.center(),
+            17.0,
+            with_alpha(pal.raise, (pal.raise.a() as f32 * hover_fade) as u8),
         );
-        painter.circle_filled(
-            *point,
-            10.0,
-            Color32::from_rgba_unmultiplied(70, 195, 245, 10),
+        painter.line_segment(
+            [
+                Pos2::new(rect.center().x - 13.0, rect.top() + 1.5),
+                Pos2::new(rect.center().x + 13.0, rect.top() + 1.5),
+            ],
+            Stroke::new(
+                1.0_f32,
+                Color32::from_rgba_unmultiplied(255, 255, 255, (46.0 * hover_fade) as u8),
+            ),
         );
     }
-}
-
-
-#[derive(Clone, Copy, PartialEq)]
-enum Icon {
-    Back,
-    Forward,
-    Reload,
-    Home,
-    History,
-    Downloads,
-    Shield,
-    Search,
-    Star,
-    Menu,
-}
-
-fn draw_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
-    // Phantom's icon paths, 24-unit grid scaled into the button.
-    let scale = 18.0 / 24.0;
-    let origin = Pos2::new(rect.center().x - 9.0, rect.center().y - 9.0);
-    let p = |x: f32, y: f32| Pos2::new(origin.x + x * scale, origin.y + y * scale);
-    let stroke = Stroke::new(1.7_f32 * scale, color);
-    let line = |points: &[(f32, f32)]| {
-        painter.add(egui::Shape::line(
-            points.iter().map(|&(x, y)| p(x, y)).collect(),
-            stroke,
-        ));
+    if response.has_focus() {
+        painter.circle_stroke(rect.center(), 16.0, Stroke::new(2.0_f32, pal.ice));
+    }
+    let colour = if enabled {
+        pal.text
+    } else {
+        with_alpha(pal.text, 82)
     };
-    match icon {
-        Icon::Back => {
-            line(&[(19.0, 12.0), (5.0, 12.0)]);
-            line(&[(11.0, 6.0), (5.0, 12.0), (11.0, 18.0)]);
-        },
-        Icon::Forward => {
-            line(&[(5.0, 12.0), (19.0, 12.0)]);
-            line(&[(13.0, 6.0), (19.0, 12.0), (13.0, 18.0)]);
-        },
-        Icon::Reload => {
-            let points: Vec<Pos2> = (0..=24)
-                .map(|i| {
-                    let a = -0.9 + (i as f32 / 24.0) * std::f32::consts::TAU * 0.86;
-                    p(12.0 + 8.0 * a.cos(), 12.0 + 8.0 * a.sin())
-                })
-                .collect();
-            painter.add(egui::Shape::line(points, stroke));
-            line(&[(20.0, 4.0), (20.0, 11.0), (13.0, 11.0)]);
-        },
-        Icon::Home => {
-            line(&[
-                (4.0, 11.0),
-                (12.0, 4.0),
-                (20.0, 11.0),
-                (20.0, 20.0),
-                (15.0, 20.0),
-                (15.0, 14.0),
-                (9.0, 14.0),
-                (9.0, 20.0),
-                (4.0, 20.0),
-                (4.0, 11.0),
-            ]);
-        },
-        Icon::History => {
-            painter.circle_stroke(p(12.0, 12.0), 8.0 * scale, stroke);
-            line(&[(12.0, 8.0), (12.0, 12.0), (15.0, 14.0)]);
-        },
-        Icon::Downloads => {
-            line(&[(12.0, 4.0), (12.0, 15.0)]);
-            line(&[(7.0, 10.0), (12.0, 15.0), (17.0, 10.0)]);
-            line(&[(5.0, 20.0), (19.0, 20.0)]);
-        },
-        Icon::Shield => {
-            line(&[
-                (12.0, 3.0),
-                (5.0, 6.0),
-                (5.0, 12.0),
-                (7.0, 17.0),
-                (12.0, 21.0),
-                (17.0, 17.0),
-                (19.0, 12.0),
-                (19.0, 6.0),
-                (12.0, 3.0),
-            ]);
-        },
-        Icon::Search => {
-            painter.circle_stroke(p(11.0, 11.0), 7.0 * scale, stroke);
-            line(&[(20.0, 20.0), (16.0, 16.0)]);
-        },
-        Icon::Star => {
-            line(&[
-                (12.0, 4.0),
-                (14.4, 9.0),
-                (20.0, 9.7),
-                (16.0, 13.6),
-                (17.0, 19.0),
-                (12.0, 16.3),
-                (7.0, 19.0),
-                (8.0, 13.6),
-                (4.0, 9.7),
-                (9.6, 9.0),
-                (12.0, 4.0),
-            ]);
-        },
-        Icon::Menu => {
-            for x in [5.0, 12.0, 19.0] {
-                painter.circle_filled(p(x, 12.0), 1.6 * scale, color);
-            }
-        },
-    }
-}
-
-fn icon_button_drawn(ui: &mut egui::Ui, icon: Icon, pal: &Palette, enabled: bool) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(34.0, 34.0), Sense::click());
-    if ui.is_rect_visible(rect) {
-        if response.hovered() && enabled {
-            ui.painter().circle_filled(rect.center(), 16.0, RAISE);
-        }
-        let color = if enabled { pal.text } else { pal.dim };
-        draw_icon(ui.painter(), rect, icon, color);
-    }
+    draw_icon(painter, rect.center(), icon_size, icon, colour);
     response
 }
 
-fn icon_button(ui: &mut egui::Ui, glyph: &str, pal: &Palette, enabled: bool) -> egui::Response {
-    ui.add_enabled(
-        enabled,
-        Button::new(RichText::new(glyph).size(16.0).color(pal.text))
-            .frame(false)
-            .min_size(Vec2::new(34.0, 34.0)),
-    )
+/// The glass surface treatment shared by `.page`, `.pop`, `.search`,
+/// `.find` and `.dial b`: shadow, glass fill, 1px line, inset highlight.
+fn glass_surface(painter: &Painter, rect: Rect, radius: f32, fill: Color32, pal: &Palette) {
+    glass_shadow(painter, rect, radius, pal);
+    rounded_fill(painter, rect, radius, fill);
+    rounded_stroke(painter, rect, radius, Stroke::new(1.0_f32, pal.line));
+    inset_highlight(painter, rect, radius, 36);
+}
+
+/// Native-checkbox stand-in: 18px, `accent-color:var(--vio)` when on.
+fn paint_checkbox(painter: &Painter, centre: Pos2, checked: bool, pal: &Palette) {
+    let rect = Rect::from_center_size(centre, Vec2::new(18.0, 18.0));
+    if checked {
+        rounded_fill(painter, rect, 3.0, pal.vio);
+        let pts = vec![
+            centre + Vec2::new(-5.0, 0.5),
+            centre + Vec2::new(-1.5, 4.0),
+            centre + Vec2::new(5.0, -4.0),
+        ];
+        painter.add(Shape::line(
+            pts,
+            Stroke::new(2.0_f32, Color32::from_rgb(255, 255, 255)),
+        ));
+    } else {
+        let fill = if pal.light {
+            Color32::from_rgba_unmultiplied(20, 22, 58, 15)
+        } else {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 18)
+        };
+        rounded_fill(painter, rect, 3.0, fill);
+        rounded_stroke(
+            painter,
+            rect,
+            3.0,
+            Stroke::new(1.0_f32, with_alpha(pal.dim, 160)),
+        );
+    }
+}
+
+/// `.item select`: ink background, line border, 10px radius, 4px 8px padding.
+fn paint_select(painter: &Painter, rect: Rect, text: &str, pal: &Palette) {
+    rounded_fill(painter, rect, 10.0, pal.select_bg);
+    rounded_stroke(painter, rect, 10.0, Stroke::new(1.0_f32, pal.line));
+    let font = outfit(14.0, 400);
+    let shown = fit_text(painter, text, font.clone(), rect.width() - 34.0);
+    left_text(
+        painter,
+        Pos2::new(rect.left() + 8.0, rect.center().y),
+        &shown,
+        font,
+        pal.text,
+    );
+    let cx = rect.right() - 11.0;
+    let cy = rect.center().y;
+    let pts = vec![
+        Pos2::new(cx - 4.0, cy - 2.0),
+        Pos2::new(cx, cy + 2.5),
+        Pos2::new(cx + 4.0, cy - 2.0),
+    ];
+    painter.add(Shape::line(pts, Stroke::new(1.5_f32, pal.dim)));
+}
+
+/// Visible part of `rect` inside `clip`, for hit-testing scrolled rows.
+fn vis_rect(rect: Rect, clip: Rect) -> Option<Rect> {
+    let r = rect.intersect(clip);
+    if r.is_positive() {
+        Some(r)
+    } else {
+        None
+    }
 }
 
 impl AppState {
     /// Draw chrome + content for one frame; returns commands to apply.
+    /// Layout is manual and absolute: strip 52px, bar 56px (9+38+9),
+    /// marks 33px — the stylesheet's exact box sizes.
     fn draw(&self, ui: &mut egui::Ui) -> Vec<Command> {
-        let ctx = &ui.ctx().clone();
+        let ctx = ui.ctx().clone();
         let mut commands = Vec::new();
         let light = self.persisted.borrow().light_theme;
         let pal = palette(light);
@@ -1056,21 +958,21 @@ impl AppState {
             visuals.window_fill = pal.ink;
             visuals.panel_fill = pal.glass;
             visuals.override_text_color = Some(pal.text);
-            visuals.widgets.inactive.bg_fill =
-                Color32::from_rgba_unmultiplied(10, 12, 28, 160);
-            visuals.widgets.inactive.corner_radius = CornerRadius::same(18);
-            visuals.widgets.hovered.bg_fill = RAISE;
-            visuals.widgets.hovered.corner_radius = CornerRadius::same(18);
-            visuals.widgets.active.bg_fill = RAISE;
-            visuals.widgets.active.corner_radius = CornerRadius::same(18);
-            visuals.selection.bg_fill = VIO;
+            visuals.selection.bg_fill = pal.vio;
+            visuals.widgets.inactive.bg_fill = pal.omni;
+            visuals.widgets.inactive.corner_radius = CornerRadius::same(19);
+            visuals.widgets.hovered.bg_fill = pal.raise;
+            visuals.widgets.hovered.corner_radius = CornerRadius::same(19);
+            visuals.widgets.active.bg_fill = pal.raise;
+            visuals.widgets.active.corner_radius = CornerRadius::same(19);
             ctx.set_visuals(visuals);
         }
-        let show_marks = self.persisted.borrow().show_bookmarks_bar;
+        if !liquid::still() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
+        let show_marks_cfg = self.persisted.borrow().show_bookmarks_bar;
         let active_index = self.active_tab_index();
-
-        // Snapshot tab/bookmark data so no RefCell borrow spans the UI.
-        let tab_infos: Vec<(String, Page, bool, bool, bool)> = self
+        let tab_infos: Vec<(String, Page, bool, bool)> = self
             .tabs
             .borrow()
             .iter()
@@ -1080,19 +982,17 @@ impl AppState {
                     t.page,
                     t.webview.can_go_back(),
                     t.webview.can_go_forward(),
-                    t.page == Page::Web
-                        && t.webview.load_status() != LoadStatus::Complete,
                 )
             })
             .collect();
         let active_page = tab_infos
             .get(active_index)
-            .map(|(_, p, _, _, _)| *p)
+            .map(|(_, p, _, _)| *p)
             .unwrap_or(Page::NewTab);
-        let (can_back, can_forward, loading) = tab_infos
+        let (can_back, can_forward) = tab_infos
             .get(active_index)
-            .map(|(_, _, b, f, l)| (*b, *f, *l))
-            .unwrap_or((false, false, false));
+            .map(|(_, _, b, f)| (*b, *f))
+            .unwrap_or((false, false));
         let bookmarks = self.persisted.borrow().bookmarks.clone();
         let history = self.persisted.borrow().history.clone();
         let current_url = self
@@ -1103,247 +1003,431 @@ impl AppState {
             .unwrap_or_default();
         let bookmarked = bookmarks.iter().any(|(_, u)| *u == current_url);
 
-        let mut chrome = self.chrome.borrow_mut();
+        let mut chrome = self.chrome.borrow().clone();
+        let full = ui.available_rect_before_wrap();
+        let narrow = full.width() < 700.0;
+        let show_marks = show_marks_cfg && !narrow;
+        let strip_h = 52.0f32;
+        let bar_h = 56.0f32;
+        let marks_h = if show_marks { 33.0 } else { 0.0 };
+        let top_h = strip_h + bar_h + marks_h;
+        chrome.toolbar_height = top_h;
+        let content_rect = Rect::from_min_max(Pos2::new(full.min.x, full.min.y + top_h), full.max);
 
-        // ---- Tab strip ----
-        let strip = Panel::top("tabstrip")
-            .frame(
-                Frame::default()
-                    .fill(Color32::from_rgb(7, 8, 18))
-                    .inner_margin(Margin::symmetric(12, 6)),
-            )
-            .show_inside(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let (logo_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(30.0, 30.0), Sense::hover());
-                    draw_logo(ui.painter(), logo_rect);
-                    ui.add_space(6.0);
-                    for (index, (title, _, _, _, tab_loading)) in tab_infos.iter().enumerate() {
-                        let selected = index == active_index;
-                        let fill = if selected { pal.glass } else { Color32::TRANSPARENT };
-                        let frame = Frame::default()
-                            .fill(fill)
-                            .stroke(if selected {
-                                Stroke::new(1.0_f32, LINE)
-                            } else {
-                                Stroke::NONE
-                            })
-                            .corner_radius(CornerRadius {
-                                nw: 18,
-                                ne: 18,
-                                sw: 0,
-                                se: 0,
-                            })
-                            .inner_margin(Margin::symmetric(12, 8));
-                        frame.show(ui, |ui| {
-                            ui.set_width(200.0);
-                            ui.horizontal(|ui| {
-                                let initial = title
-                                    .chars()
-                                    .next()
-                                    .unwrap_or('F')
-                                    .to_uppercase()
-                                    .to_string();
-                                let (fav_rect, _) = ui
-                                    .allocate_exact_size(Vec2::new(18.0, 18.0), Sense::hover());
-                                ui.painter().circle_filled(fav_rect.center(), 9.0, ICE);
-                                ui.painter().text(
-                                    fav_rect.center(),
-                                    egui::Align2::CENTER_CENTER,
-                                    initial,
-                                    FontId::proportional(10.0),
-                                    Color32::from_rgb(6, 8, 20),
-                                );
-                                if *tab_loading {
-                                    ui.spinner();
-                                }
-                                let label = ui.add(
-                                    Button::new(
-                                        RichText::new(truncate(title, 22)).color(if selected {
-                                            pal.text
-                                        } else {
-                                            pal.dim
-                                        }),
-                                    )
-                                    .frame(false),
-                                );
-                                if label.clicked() {
-                                    commands.push(Command::ActivateTab(index));
-                                }
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui
-                                        .add(
-                                            Button::new(RichText::new("×").color(pal.dim))
-                                                .frame(false),
-                                        )
-                                        .clicked()
-                                    {
-                                        commands.push(Command::CloseTab(index));
-                                    }
-                                });
-                            });
-                        });
-                    }
-                    if icon_button(ui, "+", &pal, true).clicked() {
-                        commands.push(Command::NewTab);
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if icon_button(ui, "×", &pal, true).clicked() {
-                            commands.push(Command::WindowClose);
-                        }
-                        if icon_button(ui, "▢", &pal, true).clicked() {
-                            commands.push(Command::WindowMaximize);
-                        }
-                        if icon_button(ui, "–", &pal, true).clicked() {
-                            commands.push(Command::WindowMinimize);
-                        }
-                    });
-                });
-            });
-
-        // ---- Toolbar ----
-        let toolbar = Panel::top("toolbar")
-            .frame(
-                Frame::default()
-                    .fill(Color32::from_rgb(13, 15, 34))
-                    .inner_margin(Margin::symmetric(12, 9)),
-            )
-            .show_inside(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if icon_button_drawn(ui, Icon::Back, &pal, can_back).clicked() {
-                        commands.push(Command::Back);
-                    }
-                    if icon_button_drawn(ui, Icon::Forward, &pal, can_forward).clicked() {
-                        commands.push(Command::Forward);
-                    }
-                    if icon_button_drawn(ui, Icon::Reload, &pal, true).clicked() {
-                        commands.push(Command::Reload);
-                    }
-                    if icon_button_drawn(ui, Icon::Home, &pal, true).clicked() {
-                        commands.push(Command::Home);
-                    }
-                    ui.add_space(6.0);
-                    let star_color = if bookmarked { DAWN } else { pal.text };
-                    let address_width = (ui.available_width() - 186.0).max(160.0);
-                    let omni = Frame::default()
-                        .fill(Color32::from_rgba_unmultiplied(0, 0, 0, 71))
-                        .stroke(Stroke::new(1.0_f32, LINE))
-                        .corner_radius(CornerRadius::same(19))
-                        .inner_margin(Margin::symmetric(15, 0))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                let (search_rect, _) = ui.allocate_exact_size(
-                                    Vec2::new(18.0, 38.0),
-                                    Sense::hover(),
-                                );
-                                draw_icon(ui.painter(), search_rect, Icon::Search, pal.text);
-                                ui.add_space(9.0);
-                                let field = ui.add_sized(
-                                    Vec2::new(address_width - 90.0, 38.0),
-                                    TextEdit::singleline(&mut chrome.location)
-                                        .id(Id::new("location"))
-                                        .hint_text("Search or enter address")
-                                        .frame(Frame::default())
-                                        .margin(Margin::symmetric(0, 10)),
-                                );
-                                let (star_rect, star_response) = ui.allocate_exact_size(
-                                    Vec2::new(34.0, 38.0),
-                                    Sense::click(),
-                                );
-                                draw_icon(ui.painter(), star_rect, Icon::Star, star_color);
-                                (field, star_response)
-                            })
-                            .inner
-                        })
-                        .inner;
-                    let (field, star_response) = omni;
-                    chrome.location_focused = field.has_focus();
-                    if field.changed() {
-                        chrome.location_dirty = true;
-                    }
-                    if field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                        commands.push(Command::Navigate(chrome.location.clone()));
-                    }
-                    if star_response.clicked() {
-                        commands.push(Command::ToggleBookmark);
-                    }
-                    ui.add_space(6.0);
-                    if icon_button_drawn(ui, Icon::History, &pal, true).clicked() {
-                        commands.push(Command::OpenPage(Page::History));
-                    }
-                    if icon_button_drawn(ui, Icon::Downloads, &pal, true).clicked() {
-                        commands.push(Command::OpenPage(Page::Downloads));
-                    }
-                    if icon_button_drawn(ui, Icon::Shield, &pal, true).clicked() {
-                        chrome.shield_open = !chrome.shield_open;
-                        chrome.menu_open = false;
-                    }
-                    if icon_button_drawn(ui, Icon::Menu, &pal, true).clicked() {
-                        chrome.menu_open = !chrome.menu_open;
-                        chrome.shield_open = false;
-                    }
-                });
-            });
-
-        // ---- Bookmarks bar ----
-        let mut marks_bottom = toolbar.response.rect.max.y;
-        if show_marks {
-            let marks = Panel::top("marks")
-                .frame(
-                    Frame::default()
-                        .fill(Color32::from_rgb(13, 15, 34))
-                        .stroke(Stroke::new(1.0_f32, LINE))
-                        .inner_margin(Margin::symmetric(12, 4)),
+        // Liquid field behind everything (translucent chrome lets it show).
+        let t_now = ctx.input(|i| i.time) as f32;
+        let mouse = match ctx.input(|i| i.pointer.latest_pos()) {
+            Some(pos) => {
+                let k = full.width().min(full.height()).max(1.0);
+                Vec2::new(
+                    (pos.x * 2.0 - full.width()) / k,
+                    (full.height() - pos.y * 2.0) / k,
                 )
-                .show_inside(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        for (name, url) in &bookmarks {
-                            if ui
-                                .add(
-                                    Button::new(RichText::new(name).size(13.0).color(pal.dim))
-                                        .frame(false),
-                                )
-                                .clicked()
-                            {
-                                commands.push(Command::Navigate(url.clone()));
-                            }
+            }
+            None => Vec2::new(9.0, 9.0),
+        };
+        liquid::paint(
+            &ctx.layer_painter(LayerId::background()),
+            full,
+            pal.ink,
+            light,
+            if liquid::still() { 8.0 } else { t_now + 8.0 },
+            mouse,
+        );
+
+        // ---- Tab strip (.strip, 52px, bottom-aligned tabs) ----
+        let strip_rect = Rect::from_min_size(full.min, Vec2::new(full.width(), strip_h));
+        ui.painter()
+            .rect_filled(strip_rect, CornerRadius::ZERO, pal.strip);
+        let logo_rect = Rect::from_min_size(
+            Pos2::new(full.min.x + 12.0, full.min.y + (strip_h - 30.0) / 2.0),
+            Vec2::new(30.0, 30.0),
+        );
+        draw_logo(ui.painter(), logo_rect);
+        let tabs_x0 = full.min.x + 12.0 + 30.0 + 8.0;
+        let win_w = if narrow { 0.0 } else { 106.0 };
+        let win_x = full.max.x - 12.0 - win_w;
+        let avail_tabs = (if narrow { full.max.x - 12.0 } else { win_x }) - tabs_x0 - 34.0 - 8.0;
+        let n = tab_infos.len();
+        let tab_w = if n > 0 {
+            (avail_tabs / n as f32).min(200.0).max(0.0)
+        } else {
+            0.0
+        };
+        let tabs_end = tabs_x0 + tab_w * n as f32;
+        let tab_y = full.min.y + strip_h - 42.0;
+
+        // The sliding blob behind the active tab.
+        if n > 0 && tab_w > 0.0 {
+            let idx = active_index.min(n - 1);
+            let target = (tabs_x0 + tab_w * idx as f32, tab_w);
+            let now = std::time::Instant::now();
+            let displayed = match chrome.blob_anim {
+                Some((from, to, start)) => {
+                    let p = start.elapsed().as_secs_f32() / 0.45;
+                    if p >= 1.0 {
+                        chrome.blob_anim = None;
+                        to
+                    } else {
+                        let e = bezier_blob(p);
+                        (from.0 + (to.0 - from.0) * e, from.1 + (to.1 - from.1) * e)
+                    }
+                }
+                None => match chrome.blob_rect {
+                    Some(cur)
+                        if (cur.0 - target.0).abs() > 0.5 || (cur.1 - target.1).abs() > 0.5 =>
+                    {
+                        if !liquid::still() {
+                            chrome.blob_anim = Some((cur, target, now));
                         }
-                    });
-                });
-            marks_bottom = marks.response.rect.max.y;
-        }
-        chrome.toolbar_height = marks_bottom.max(strip.response.rect.max.y);
-        if loading {
-            let bar = Panel::top("loading")
-                .frame(Frame::default().fill(pal.ink).inner_margin(Margin::ZERO))
-                .show_inside(ui, |ui| {
-                    ui.add(egui::ProgressBar::new(0.6).desired_height(2.0).animate(true));
-                });
-            chrome.toolbar_height = bar.response.rect.max.y;
+                        cur
+                    }
+                    Some(cur) => cur,
+                    None => target,
+                },
+            };
+            chrome.blob_rect = Some(displayed);
+            let (bx, bw) = displayed;
+            let blob_rect = Rect::from_min_size(Pos2::new(bx, tab_y), Vec2::new(bw, 42.0));
+            let painter = ui.painter();
+            // Ears: quarter-discs flaring 16px either side of the blob.
+            let ear = |cx: f32, flip: bool, pts: &mut Vec<Pos2>| {
+                for i in 0..=10 {
+                    let a = (i as f32 / 10.0) * std::f32::consts::FRAC_PI_2;
+                    let (sin, cos) = (a.sin(), a.cos());
+                    if flip {
+                        pts.push(Pos2::new(cx - 16.0 * cos, tab_y + 26.0 + 16.0 * sin));
+                    } else {
+                        pts.push(Pos2::new(cx + 16.0 * cos, tab_y + 26.0 + 16.0 * sin));
+                    }
+                }
+            };
+            let mut left_pts = Vec::new();
+            ear(bx - 16.0, false, &mut left_pts);
+            left_pts.push(Pos2::new(bx, tab_y + 42.0));
+            painter.add(Shape::convex_polygon(left_pts, pal.glass, Stroke::NONE));
+            let mut right_pts = Vec::new();
+            ear(bx + bw + 16.0, true, &mut right_pts);
+            right_pts.push(Pos2::new(bx + bw, tab_y + 42.0));
+            painter.add(Shape::convex_polygon(right_pts, pal.glass, Stroke::NONE));
+            painter.rect_filled(
+                blob_rect,
+                CornerRadius {
+                    nw: 18,
+                    ne: 18,
+                    sw: 0,
+                    se: 0,
+                },
+                pal.glass,
+            );
+            inset_highlight(painter, blob_rect, 18.0, 72);
         }
 
-        // ---- Popups (right panels: the webview blit covers floating areas) ----
-        if chrome.menu_open {
-            self.draw_menu(ui, &pal, &mut commands);
+        let tab_pad_l = if narrow { 10.0 } else { 14.0 };
+        let title_gap = if narrow { 5.0 } else { 9.0 };
+        for (index, (title, _, _, _)) in tab_infos.iter().enumerate() {
+            if tab_w <= 0.0 {
+                break;
+            }
+            let rect = Rect::from_min_size(
+                Pos2::new(tabs_x0 + tab_w * index as f32, tab_y),
+                Vec2::new(tab_w, 42.0),
+            );
+            let selected = index == active_index;
+            let resp = ui.allocate_rect(rect, Sense::click());
+            let show_close = !narrow || selected;
+            let close_rect = Rect::from_center_size(
+                Pos2::new(rect.right() - 10.0 - 11.0, rect.center().y),
+                Vec2::new(22.0, 22.0),
+            );
+            let close_resp = if show_close {
+                Some(ui.allocate_rect(close_rect, Sense::click()))
+            } else {
+                None
+            };
+            let painter = ui.painter();
+            if let Some(cr) = &close_resp {
+                if cr.hovered() {
+                    painter.circle_filled(close_rect.center(), 11.0, pal.raise);
+                }
+            }
+            let initial = title
+                .chars()
+                .next()
+                .unwrap_or('F')
+                .to_uppercase()
+                .to_string();
+            draw_favicon(
+                painter,
+                Pos2::new(rect.left() + tab_pad_l + 9.0, rect.center().y),
+                18.0,
+                &initial,
+                &pal,
+            );
+            let text_x = rect.left() + tab_pad_l + 18.0 + title_gap;
+            let text_max = if show_close {
+                close_rect.left() - 6.0 - text_x
+            } else {
+                rect.right() - 10.0 - text_x
+            }
+            .max(0.0);
+            let colour = if selected || resp.hovered() {
+                pal.text
+            } else {
+                pal.dim
+            };
+            let shown = fit_text(painter, title, outfit(14.0, 400), text_max);
+            left_text(
+                painter,
+                Pos2::new(text_x, rect.center().y),
+                &shown,
+                outfit(14.0, 400),
+                colour,
+            );
+            if let Some(cr) = &close_resp {
+                draw_icon(painter, close_rect.center(), 14.0, Icon::Close, pal.text);
+                if cr.clicked() {
+                    commands.push(Command::CloseTab(index));
+                    continue;
+                }
+            }
+            if resp.clicked() {
+                commands.push(Command::ActivateTab(index));
+            }
         }
-        if chrome.shield_open {
-            self.draw_shield(ui, &pal, &mut commands);
+
+        // New tab (.ib after the tab wrap) and window controls (.win).
+        let new_rect = Rect::from_min_size(
+            Pos2::new(tabs_end + 8.0, full.min.y + strip_h - 34.0),
+            Vec2::new(34.0, 34.0),
+        );
+        if ib_button(ui, new_rect, &pal, Icon::Plus, true, 18.0).clicked() {
+            commands.push(Command::NewTab);
         }
-        if chrome.find_open {
-            self.draw_find(ui, &pal, &mut chrome, &mut commands);
+        if !narrow {
+            let win_y = full.min.y + (strip_h - 34.0) / 2.0;
+            let mk =
+                |dx: f32| Rect::from_min_size(Pos2::new(win_x + dx, win_y), Vec2::new(34.0, 34.0));
+            if ib_button(ui, mk(0.0), &pal, Icon::Minus, true, 14.0).clicked() {
+                commands.push(Command::WindowMinimize);
+            }
+            if ib_button(ui, mk(36.0), &pal, Icon::Square, true, 14.0).clicked() {
+                commands.push(Command::WindowMaximize);
+            }
+            if ib_button(ui, mk(72.0), &pal, Icon::Close, true, 14.0).clicked() {
+                commands.push(Command::WindowClose);
+            }
+        }
+
+        // ---- Toolbar (.bar) ----
+        let bar_y = full.min.y + strip_h;
+        let bar_rect =
+            Rect::from_min_size(Pos2::new(full.min.x, bar_y), Vec2::new(full.width(), bar_h));
+        ui.painter()
+            .rect_filled(bar_rect, CornerRadius::ZERO, pal.glass);
+        let btn_y = bar_y + (bar_h - 34.0) / 2.0;
+        let btn = |x: f32| Rect::from_min_size(Pos2::new(x, btn_y), Vec2::new(34.0, 34.0));
+        let mut bx = full.min.x + 12.0;
+        if ib_button(ui, btn(bx), &pal, Icon::Back, can_back, 18.0).clicked() && can_back {
+            commands.push(Command::Back);
+        }
+        bx += 38.0;
+        if !narrow
+            && ib_button(ui, btn(bx), &pal, Icon::Forward, can_forward, 18.0).clicked()
+            && can_forward
+        {
+            commands.push(Command::Forward);
+        }
+        if !narrow {
+            bx += 38.0;
+        }
+        if ib_button(ui, btn(bx), &pal, Icon::Reload, true, 18.0).clicked() {
+            commands.push(Command::Reload);
+        }
+        bx += 38.0;
+        if !narrow {
+            if ib_button(ui, btn(bx), &pal, Icon::Home, true, 18.0).clicked() {
+                commands.push(Command::Home);
+            }
+            bx += 38.0;
+        }
+        // Right cluster: history/downloads (.wide), shield, menu.
+        let right_count = if narrow { 2 } else { 4 };
+        let right_w = right_count as f32 * 34.0 + (right_count as f32 - 1.0) * 4.0;
+        let right_x = full.max.x - 12.0 - right_w;
+        let omni_x = bx + 4.0 + 6.0;
+        let omni_w = (right_x - 4.0 - 6.0 - omni_x).max(120.0);
+        let omni_y = bar_y + 9.0;
+        let omni_rect = Rect::from_min_size(Pos2::new(omni_x, omni_y), Vec2::new(omni_w, 38.0));
+        rounded_fill(ui.painter(), omni_rect, 19.0, pal.omni);
+        draw_icon(
+            ui.painter(),
+            Pos2::new(omni_x + 15.0 + 9.0, omni_y + 19.0),
+            18.0,
+            Icon::Search,
+            pal.text,
+        );
+        let star_rect = Rect::from_min_size(
+            Pos2::new(omni_rect.right() - 3.0 - 34.0, omni_y + 2.0),
+            Vec2::new(34.0, 34.0),
+        );
+        let input_x = omni_x + 15.0 + 18.0 + 9.0;
+        let input_rect = Rect::from_min_size(
+            Pos2::new(input_x, omni_y),
+            Vec2::new((star_rect.left() - 2.0 - input_x).max(10.0), 38.0),
+        );
+        let field = {
+            let edit = TextEdit::singleline(&mut chrome.location)
+                .id(Id::new("location"))
+                .hint_text("Search or enter address")
+                .vertical_align(Align::Center)
+                .font(outfit(14.0, 400))
+                .text_color(pal.text)
+                .frame(Frame::default());
+            ui.put(input_rect, edit)
+        };
+        chrome.location_focused = field.has_focus();
+        if field.changed() {
+            chrome.location_dirty = true;
+        }
+        if field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+            commands.push(Command::Navigate(chrome.location.clone()));
+        }
+        // Border + focus glow + loading sweep over the omni box.
+        let painter = ui.painter();
+        let focus_fade =
+            ctx.animate_bool_with_time(Id::new("omni-focus"), chrome.location_focused, 0.3);
+        rounded_stroke(
+            painter,
+            omni_rect,
+            19.0,
+            Stroke::new(1.0_f32, lerp_color(pal.line, pal.vio, focus_fade)),
+        );
+        if focus_fade > 0.01 {
+            focus_glow(painter, omni_rect, 19.0, &pal, 3.0, 26.0, focus_fade);
+        }
+        if let Some(start) = chrome.sweep_start {
+            let p = start.elapsed().as_secs_f32() / 0.8;
+            if p >= 1.0 {
+                chrome.sweep_start = None;
+            } else {
+                let ease_out = |x: f32| 1.0 - (1.0 - x).powi(3);
+                let wfrac = if p < 0.9 { ease_out(p / 0.9) } else { 1.0 };
+                let alpha = if p > 0.9 { 1.0 - (p - 0.9) / 0.1 } else { 1.0 };
+                let sw = omni_w * wfrac;
+                let clip = painter.with_clip_rect(omni_rect);
+                let steps = 48;
+                for i in 0..steps {
+                    let sx = omni_x + sw * (i as f32 / steps as f32);
+                    let colour = with_alpha(
+                        gradient_color((i as f32 + 0.5) / steps as f32),
+                        (alpha * 255.0) as u8,
+                    );
+                    clip.rect_filled(
+                        Rect::from_min_size(
+                            Pos2::new(sx, omni_y + 36.0),
+                            Vec2::new(sw / steps as f32 + 1.0, 2.0),
+                        ),
+                        CornerRadius::ZERO,
+                        colour,
+                    );
+                }
+            }
+        }
+        // Star (bookmark toggle) inside the omni, right-aligned.
+        let star_resp = ui.allocate_rect(star_rect, Sense::click());
+        if star_resp.hovered() {
+            ui.painter()
+                .circle_filled(star_rect.center(), 17.0, pal.raise);
+        }
+        let star_colour = if bookmarked { pal.dawn } else { pal.text };
+        draw_icon(
+            ui.painter(),
+            star_rect.center(),
+            18.0,
+            Icon::Star,
+            star_colour,
+        );
+        if star_resp.clicked() {
+            commands.push(Command::ToggleBookmark);
+        }
+
+        let menu_btn_rect;
+        let shield_btn_rect;
+        let mut rx = right_x;
+        if !narrow {
+            if ib_button(ui, btn(rx), &pal, Icon::History, true, 18.0).clicked() {
+                commands.push(Command::OpenPage(Page::History));
+            }
+            rx += 38.0;
+            if ib_button(ui, btn(rx), &pal, Icon::Downloads, true, 18.0).clicked() {
+                commands.push(Command::OpenPage(Page::Downloads));
+            }
+            rx += 38.0;
+        }
+        shield_btn_rect = btn(rx);
+        if ib_button(ui, shield_btn_rect, &pal, Icon::Shield, true, 18.0).clicked() {
+            chrome.shield_open = !chrome.shield_open;
+            chrome.menu_open = false;
+        }
+        rx += 38.0;
+        menu_btn_rect = btn(rx);
+        if ib_button(ui, menu_btn_rect, &pal, Icon::Menu, true, 18.0).clicked() {
+            chrome.menu_open = !chrome.menu_open;
+            chrome.shield_open = false;
+        }
+
+        // ---- Bookmarks bar (.marks) ----
+        if show_marks {
+            let marks_y = bar_y + bar_h;
+            let marks_rect = Rect::from_min_size(
+                Pos2::new(full.min.x, marks_y),
+                Vec2::new(full.width(), marks_h),
+            );
+            ui.painter()
+                .rect_filled(marks_rect, CornerRadius::ZERO, pal.glass);
+            ui.painter().line_segment(
+                [
+                    Pos2::new(full.min.x, marks_y + marks_h - 0.5),
+                    Pos2::new(full.max.x, marks_y + marks_h - 0.5),
+                ],
+                Stroke::new(1.0_f32, pal.line),
+            );
+            let font = outfit(13.0, 400);
+            let mut mx = full.min.x + 12.0;
+            for (name, url) in &bookmarks {
+                if mx > full.max.x - 12.0 {
+                    break;
+                }
+                let w = measure(ui.painter(), name, font.clone()) + 22.0;
+                let rect = Rect::from_min_size(Pos2::new(mx, marks_y), Vec2::new(w, 25.0));
+                let resp = ui.allocate_rect(rect, Sense::click());
+                if resp.hovered() {
+                    rounded_fill(ui.painter(), rect, 12.0, pal.raise);
+                }
+                left_text(
+                    ui.painter(),
+                    Pos2::new(mx + 11.0, marks_y + 12.5),
+                    name,
+                    font.clone(),
+                    if resp.hovered() { pal.text } else { pal.dim },
+                );
+                if resp.clicked() {
+                    commands.push(Command::Navigate(url.clone()));
+                }
+                mx += w + 2.0;
+            }
         }
 
         // ---- Content ----
-        let content_rect = ui.available_rect_before_wrap();
         if active_page == Page::Web {
-            self.paint_webview(ctx, content_rect);
+            self.paint_webview(&ctx, content_rect);
         } else {
             self.draw_internal_page(
                 ui,
                 content_rect,
                 active_page,
                 &pal,
-                light,
                 &bookmarks,
                 &history,
                 &mut chrome,
@@ -1351,6 +1435,50 @@ impl AppState {
             );
         }
 
+        // ---- Floating pops (.pop, .find) ----
+        let mut menu_rect_opt = None;
+        let mut shield_rect_opt = None;
+        if chrome.menu_open {
+            menu_rect_opt = self.draw_menu_pop(&ctx, &pal, &mut chrome, &mut commands, top_h);
+        }
+        if chrome.shield_open {
+            shield_rect_opt = self.draw_shield_pop(&ctx, &pal, &mut chrome, &mut commands, top_h);
+        }
+        if chrome.find_open {
+            self.draw_find_pop(
+                &ctx,
+                &pal,
+                &mut chrome,
+                &mut commands,
+                top_h,
+                active_page,
+                &bookmarks,
+                &history,
+            );
+        }
+        let clicked_pos = ctx.input(|i| {
+            if i.pointer.primary_clicked() {
+                i.pointer.latest_pos()
+            } else {
+                None
+            }
+        });
+        if let Some(pos) = clicked_pos {
+            if chrome.menu_open
+                && !menu_btn_rect.contains(pos)
+                && !menu_rect_opt.map(|r| r.contains(pos)).unwrap_or(false)
+            {
+                chrome.menu_open = false;
+            }
+            if chrome.shield_open
+                && !shield_btn_rect.contains(pos)
+                && !shield_rect_opt.map(|r| r.contains(pos)).unwrap_or(false)
+            {
+                chrome.shield_open = false;
+            }
+        }
+
+        *self.chrome.borrow_mut() = chrome;
         commands
     }
 
@@ -1363,10 +1491,8 @@ impl AppState {
             let tabs = self.tabs.borrow();
             if let Some(tab) = tabs.get(index) {
                 if size != tab.webview.size().to_f32() {
-                    tab.webview.resize(PhysicalSize::new(
-                        size.width as u32,
-                        size.height as u32,
-                    ));
+                    tab.webview
+                        .resize(PhysicalSize::new(size.width as u32, size.height as u32));
                 }
                 self.offscreen
                     .make_current()
@@ -1390,6 +1516,219 @@ impl AppState {
         }
     }
 
+    /// A `.item` list row: gradient favicon, title over dim URL, dim
+    /// right-aligned meta. Title click navigates.
+    #[allow(clippy::too_many_arguments)]
+    fn list_row(
+        &self,
+        ui: &mut egui::Ui,
+        painter: &Painter,
+        clip: Rect,
+        row: Rect,
+        title: &str,
+        url: &str,
+        right: &str,
+        pal: &Palette,
+        commands: &mut Vec<Command>,
+    ) {
+        let initial = title
+            .chars()
+            .next()
+            .unwrap_or('F')
+            .to_uppercase()
+            .to_string();
+        draw_favicon(
+            painter,
+            Pos2::new(row.left() + 4.0 + 9.0, row.center().y),
+            18.0,
+            &initial,
+            pal,
+        );
+        let tx = row.left() + 4.0 + 18.0 + 12.0;
+        let right_w = if right.is_empty() {
+            0.0
+        } else {
+            measure(painter, right, outfit(12.0, 400)) + 12.0
+        };
+        let avail = (row.right() - 4.0 - right_w - tx).max(0.0);
+        let title_font = outfit(14.0, 400);
+        let shown_t = fit_text(painter, title, title_font.clone(), avail);
+        let tw = measure(painter, &shown_t, title_font.clone());
+        let shown_u = fit_text(painter, url, outfit(12.0, 400), avail);
+        let ty = row.top() + 12.0 + 10.0;
+        let uy = ty + 10.0 + 9.0;
+        left_text(painter, Pos2::new(tx, ty), &shown_t, title_font, pal.text);
+        left_text(
+            painter,
+            Pos2::new(tx, uy),
+            &shown_u,
+            outfit(12.0, 400),
+            pal.dim,
+        );
+        let trect = Rect::from_min_size(Pos2::new(tx, ty - 10.0), Vec2::new(tw, 20.0));
+        if let Some(v) = vis_rect(trect, clip) {
+            if ui.allocate_rect(v, Sense::click()).clicked() {
+                commands.push(Command::Navigate(url.to_owned()));
+            }
+        }
+        if !right.is_empty() {
+            painter.text(
+                Pos2::new(row.right() - 4.0, row.center().y),
+                Align2::RIGHT_CENTER,
+                right,
+                outfit(12.0, 400),
+                pal.dim,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_newtab(
+        &self,
+        ui: &mut egui::Ui,
+        rect: Rect,
+        pal: &Palette,
+        bookmarks: &[(String, String)],
+        chrome: &mut Chrome,
+        commands: &mut Vec<Command>,
+    ) {
+        let painter = ui.painter().clone();
+        let cx = rect.center().x;
+        let word_size = (rect.width() * 0.07).clamp(40.0, 62.0);
+        let word_h = word_size * 1.15;
+        let date_h = 14.0 * 1.45;
+        let dials_n = bookmarks.len().min(6);
+        let dial_col_h = 60.0 + 9.0 + 13.0 * 1.45;
+        let total = 104.0 + 6.0 + word_h + date_h + 26.0 + 58.0 + 30.0 + dial_col_h;
+        let start_y = (rect.min.y + (rect.height() - total) / 2.0).max(rect.min.y + 28.0);
+
+        let float_off = if liquid::still() {
+            0.0
+        } else {
+            let t = ui.ctx().input(|i| i.time) as f32;
+            let phase = (t % 6.0) / 6.0;
+            -9.0 * (0.5 - 0.5 * (2.0 * std::f32::consts::PI * phase).cos())
+        };
+        let hero_rect = Rect::from_center_size(
+            Pos2::new(cx, start_y + 52.0 + float_off),
+            Vec2::new(104.0, 104.0),
+        );
+        draw_logo(&painter, hero_rect);
+
+        let word_y = start_y + 104.0 + 6.0;
+        centred_text(
+            &painter,
+            Pos2::new(cx, word_y + word_h / 2.0),
+            "Fenovia",
+            outfit(word_size, 600),
+            pal.text,
+        );
+        let date_y = word_y + word_h;
+        centred_text(
+            &painter,
+            Pos2::new(cx, date_y + date_h / 2.0),
+            &date_line(),
+            outfit(14.0, 400),
+            pal.dim,
+        );
+
+        let search_y = date_y + date_h + 26.0;
+        let search_w = 580.0f32.min((rect.width() - 40.0).max(0.0));
+        let search_rect = Rect::from_min_size(
+            Pos2::new(cx - search_w / 2.0, search_y),
+            Vec2::new(search_w, 58.0),
+        );
+        glass_surface(&painter, search_rect, 29.0, pal.glass, pal);
+        draw_icon(
+            &painter,
+            Pos2::new(search_rect.left() + 22.0 + 9.0, search_y + 29.0),
+            18.0,
+            Icon::Search,
+            pal.text,
+        );
+        let input_rect = Rect::from_min_size(
+            Pos2::new(search_rect.left() + 52.0, search_y),
+            Vec2::new((search_w - 52.0 - 22.0).max(10.0), 58.0),
+        );
+        let field = {
+            let edit = TextEdit::singleline(&mut chrome.search_text)
+                .id(Id::new("bigsearch"))
+                .hint_text("Search the web")
+                .vertical_align(Align::Center)
+                .font(outfit(14.0, 400))
+                .text_color(pal.text)
+                .frame(Frame::default());
+            ui.put(input_rect, edit)
+        };
+        let search_fade =
+            ui.ctx()
+                .animate_bool_with_time(Id::new("bigsearch-focus"), field.has_focus(), 0.3);
+        if search_fade > 0.01 {
+            rounded_stroke(
+                &painter,
+                search_rect,
+                29.0,
+                Stroke::new(1.0_f32, lerp_color(pal.line, pal.vio, search_fade)),
+            );
+            focus_glow(&painter, search_rect, 29.0, pal, 4.0, 44.0, search_fade);
+        }
+        if field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+            commands.push(Command::Navigate(chrome.search_text.clone()));
+            chrome.search_text.clear();
+        }
+
+        let dial_top = search_y + 58.0 + 30.0;
+        if dials_n > 0 {
+            let row_w = dials_n as f32 * 84.0 + (dials_n as f32 - 1.0) * 18.0;
+            let mut dx = cx - row_w / 2.0;
+            for (i, (name, url)) in bookmarks[..dials_n].iter().enumerate() {
+                let col = Rect::from_min_size(Pos2::new(dx, dial_top), Vec2::new(84.0, dial_col_h));
+                let resp = ui.allocate_rect(col, Sense::click());
+                let morph =
+                    ui.ctx()
+                        .animate_bool_with_time(Id::new(("dial", i)), resp.hovered(), 0.5);
+                let bsize = 60.0 * (1.0 + 0.06 * morph);
+                let bcentre = Pos2::new(col.center().x, dial_top + 30.0 - 4.0 * morph);
+                let brect = Rect::from_center_size(bcentre, Vec2::new(bsize, bsize));
+                for i in (1..=12u32).rev() {
+                    let grow = i as f32 * 3.0;
+                    let frac = i as f32 / 12.0;
+                    let alpha = (2.0 + 10.0 * (1.0 - frac)) as u8;
+                    painter.circle_filled(
+                        bcentre + Vec2::new(0.0, 16.0),
+                        bsize / 2.0 + grow,
+                        with_alpha(pal.shadow, alpha),
+                    );
+                }
+                painter.add(Shape::convex_polygon(
+                    blob_points(brect, morph),
+                    pal.glass,
+                    Stroke::new(1.0_f32, pal.line),
+                ));
+                let initial = name
+                    .chars()
+                    .next()
+                    .unwrap_or('F')
+                    .to_uppercase()
+                    .to_string();
+                centred_text(&painter, bcentre, &initial, outfit(21.0, 500), pal.text);
+                let label_font = outfit(13.0, 400);
+                let shown = fit_text(&painter, name, label_font.clone(), 84.0);
+                centred_text(
+                    &painter,
+                    Pos2::new(col.center().x, dial_top + 60.0 + 9.0 + 9.0),
+                    &shown,
+                    label_font,
+                    pal.text,
+                );
+                if resp.clicked() {
+                    commands.push(Command::Navigate(url.clone()));
+                }
+                dx += 84.0 + 18.0;
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw_internal_page(
         &self,
@@ -1397,469 +1736,599 @@ impl AppState {
         rect: Rect,
         page: Page,
         pal: &Palette,
-        light: bool,
         bookmarks: &[(String, String)],
         history: &[(String, String, String)],
         chrome: &mut Chrome,
         commands: &mut Vec<Command>,
     ) {
-        draw_liquid(&ui.ctx().layer_painter(LayerId::background()), rect, light);
-        egui::CentralPanel::default()
-            .frame(Frame::default().fill(Color32::TRANSPARENT))
-            .show_inside(ui, |ui| {
-                if page == Page::NewTab {
-                    ui.vertical_centered(|ui| {
-                        ui.add_space((rect.height() * 0.16).max(24.0));
-                        let (logo_rect, _) =
-                            ui.allocate_exact_size(Vec2::new(104.0, 104.0), Sense::hover());
-                        draw_logo(ui.painter(), logo_rect);
-                        ui.label(
-                            RichText::new("Fenovia")
-                                .size(62.0)
-                                .strong()
-                                .color(pal.text),
-                        );
-                        ui.label(RichText::new(date_line()).size(14.0).color(pal.dim));
-                        ui.add_space(22.0);
-                        let search_width = 580.0_f32.min(rect.width() - 40.0);
-                        let search = ui.horizontal(|ui| {
-                            ui.add_space(((rect.width() - search_width) / 2.0).max(0.0));
-                        Frame::default()
-                            .fill(Color32::from_rgba_unmultiplied(14, 17, 36, 140))
-                            .stroke(Stroke::new(1.0_f32, LINE))
-                            .corner_radius(CornerRadius::same(29))
-                            .inner_margin(Margin::symmetric(22, 0))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    let (icon_rect, _) = ui.allocate_exact_size(
-                                        Vec2::new(18.0, 58.0),
-                                        Sense::hover(),
-                                    );
-                                    draw_icon(ui.painter(), icon_rect, Icon::Search, pal.text);
-                                    ui.add_space(12.0);
-                                    ui.add_sized(
-                                        Vec2::new(
-                                            search_width - 74.0,
-                                            58.0,
-                                        ),
-                                        TextEdit::singleline(&mut chrome.search_text)
-                                            .id(Id::new("bigsearch"))
-                                            .hint_text("Search the web")
-                                            .frame(Frame::default())
-                                            .margin(Margin::symmetric(0, 18)),
-                                    )
-                                })
-                                .inner
-                            })
-                            .inner
-                        })
-                        .inner;
-                        if search.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                            commands.push(Command::Navigate(chrome.search_text.clone()));
-                            chrome.search_text.clear();
-                        }
-                        ui.add_space(28.0);
-                        ui.horizontal(|ui| {
-                            let dials = &bookmarks[..bookmarks.len().min(6)];
-                            let total = dials.len() as f32 * 96.0;
-                            ui.add_space(((rect.width() - total) / 2.0).max(0.0));
-                            for (name, url) in dials {
-                                ui.vertical(|ui| {
-                                    let initial = name
-                                        .chars()
-                                        .next()
-                                        .unwrap_or('F')
-                                        .to_uppercase()
-                                        .to_string();
-                                    let button = ui.add_sized(
-                                        Vec2::new(60.0, 60.0),
-                                        Button::new(
-                                            RichText::new(initial).size(21.0).color(pal.text),
-                                        )
-                                        .fill(Color32::from_rgba_unmultiplied(14, 17, 36, 165))
-                                        .stroke(Stroke::new(1.0_f32, LINE))
-                                        .corner_radius(CornerRadius::same(28)),
-                                    );
-                                    if button.clicked() {
-                                        commands.push(Command::Navigate(url.clone()));
-                                    }
-                                    ui.label(RichText::new(name).size(13.0).color(pal.text));
-                                });
-                                ui.add_space(14.0);
-                            }
-                        });
-                    });
-                    return;
+        if page == Page::NewTab {
+            self.draw_newtab(ui, rect, pal, bookmarks, chrome, commands);
+            return;
+        }
+        let painter = ui.painter().with_clip_rect(rect);
+        let card_w = (rect.width() - 24.0).min(700.0).max(10.0);
+        let inner_w = (card_w - 52.0).max(10.0);
+        let lh = |s: f32| s * 1.45;
+        let header_h = 28.0 + lh(27.0) + 14.0;
+        let row_h_list = 12.0 + lh(14.0) + lh(12.0) + 12.0 + 1.0;
+        let downloads = if page == Page::Downloads {
+            self.persisted.borrow().downloads.clone()
+        } else {
+            Vec::new()
+        };
+        let rows_h = match page {
+            Page::Settings => 53.0 + 53.0 + 62.0 + 62.0,
+            Page::About => {
+                let text = "Fenovia Browser 1.0.2. Pages are rendered by the Servo engine \
+                     in-process and shown here; the interface itself is one \
+                     surface shared by you and the Resident.";
+                painter
+                    .layout(text.to_owned(), outfit(14.0, 400), pal.dim, inner_w)
+                    .size()
+                    .y
+            }
+            Page::Bookmarks => {
+                if bookmarks.is_empty() {
+                    lh(14.0)
+                } else {
+                    row_h_list * bookmarks.len() as f32
                 }
-
-                // Glass card pages: settings / history / bookmarks / downloads / about.
-                let card_width = 700.0_f32.min(rect.width() - 24.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(((rect.width() - card_width) / 2.0 - 26.0).max(0.0));
-                    ui.vertical(|ui| {
-                    ui.add_space(28.0);
-                    Frame::default()
-                        .fill(pal.glass)
-                        .stroke(Stroke::new(1.0_f32, LINE))
-                        .corner_radius(CornerRadius::same(26))
-                        .inner_margin(Margin::symmetric(26, 24))
-                        .show(ui, |ui| {
-                            ui.set_width(card_width);
-                            ui.label(
-                                RichText::new(page.title())
-                                    .size(27.0)
-                                    .color(pal.text),
-                            );
-                            ui.add_space(14.0);
-                            match page {
-                                Page::Settings => {
-                                    let persisted = self.persisted.borrow();
-                                    let mut light_now = persisted.light_theme;
-                                    let mut marks_now = persisted.show_bookmarks_bar;
-                                    drop(persisted);
-                                    ui.horizontal(|ui| {
-                                        ui.label(RichText::new("Appearance").color(pal.text));
-                                        ui.with_layout(
-                                            Layout::right_to_left(Align::Center),
-                                            |ui| {
-                                                let label = if light_now { "Light" } else { "Dark" };
-                                                if ui.button(label).clicked() {
-                                                    light_now = !light_now;
-                                                    commands.push(Command::ToggleTheme);
-                                                }
-                                            },
-                                        );
-                                    });
-                                    ui.separator();
-                                    ui.horizontal(|ui| {
-                                        ui.vertical(|ui| {
-                                            ui.label(
-                                                RichText::new("Show bookmarks bar")
-                                                    .color(pal.text),
-                                            );
-                                            ui.label(
-                                                RichText::new("Below the address bar")
-                                                    .size(12.0)
-                                                    .color(pal.dim),
-                                            );
-                                        });
-                                        ui.with_layout(
-                                            Layout::right_to_left(Align::Center),
-                                            |ui| {
-                                                if ui.checkbox(&mut marks_now, "").changed() {
-                                                    commands
-                                                        .push(Command::ToggleBookmarksBar);
-                                                }
-                                            },
-                                        );
-                                    });
-                                    ui.separator();
-                                    ui.horizontal(|ui| {
-                                        ui.label(RichText::new("Search engine").color(pal.text));
-                                        ui.with_layout(
-                                            Layout::right_to_left(Align::Center),
-                                            |ui| {
-                                                ui.label(
-                                                    RichText::new("DuckDuckGo").color(pal.dim),
-                                                );
-                                            },
-                                        );
-                                    });
-                                    ui.separator();
-                                    ui.horizontal(|ui| {
-                                        ui.vertical(|ui| {
-                                            ui.label(
-                                                RichText::new("Restore tabs on start")
-                                                    .color(pal.text),
-                                            );
-                                            ui.label(
-                                                RichText::new("Reopen your last session")
-                                                    .size(12.0)
-                                                    .color(pal.dim),
-                                            );
-                                        });
-                                        ui.with_layout(
-                                            Layout::right_to_left(Align::Center),
-                                            |ui| {
-                                                let mut restore = true;
-                                                ui.checkbox(&mut restore, "");
-                                            },
-                                        );
-                                    });
-                                },
-                                Page::History => {
-                                    if history.is_empty() {
-                                        ui.label(
-                                            RichText::new(
-                                                "No history yet. Pages you visit appear here.",
-                                            )
-                                            .color(pal.dim),
-                                        );
-                                    }
-                                    ScrollArea::vertical()
-                                        .max_height(rect.height() - 220.0)
-                                        .show(ui, |ui| {
-                                            for (title, url, when) in history {
-                                                ui.horizontal(|ui| {
-                                                    if ui
-                                                        .add(
-                                                            Button::new(
-                                                                RichText::new(title)
-                                                                    .color(pal.text),
-                                                            )
-                                                            .frame(false),
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        commands.push(Command::Navigate(
-                                                            url.clone(),
-                                                        ));
-                                                    }
-                                                    ui.label(
-                                                        RichText::new(url)
-                                                            .size(12.0)
-                                                            .color(pal.dim),
-                                                    );
-                                                    ui.with_layout(
-                                                        Layout::right_to_left(Align::Center),
-                                                        |ui| {
-                                                            ui.label(
-                                                                RichText::new(when)
-                                                                    .size(12.0)
-                                                                    .color(pal.dim),
-                                                            );
-                                                        },
-                                                    );
-                                                });
-                                                ui.separator();
-                                            }
-                                        });
-                                },
-                                Page::Bookmarks => {
-                                    if bookmarks.is_empty() {
-                                        ui.label(
-                                            RichText::new(
-                                                "No bookmarks yet. Press the star in the address bar to add one.",
-                                            )
-                                            .color(pal.dim),
-                                        );
-                                    }
-                                    for (name, url) in bookmarks {
-                                        ui.horizontal(|ui| {
-                                            if ui
-                                                .add(
-                                                    Button::new(
-                                                        RichText::new(name).color(pal.text),
-                                                    )
-                                                    .frame(false),
-                                                )
-                                                .clicked()
-                                            {
-                                                commands.push(Command::Navigate(url.clone()));
-                                            }
-                                            ui.label(
-                                                RichText::new(url).size(12.0).color(pal.dim),
-                                            );
-                                        });
-                                        ui.separator();
-                                    }
-                                },
-                                Page::Downloads => {
-                                    let downloads = self.persisted.borrow().downloads.clone();
-                                    if downloads.is_empty() {
-                                        ui.label(
-                                            RichText::new(
-                                                "No downloads yet. Download links and files you save appear here, in ~/Downloads.",
-                                            )
-                                            .color(pal.dim),
-                                        );
-                                    }
-                                    for record in &downloads {
-                                        ui.horizontal(|ui| {
-                                            ui.vertical(|ui| {
-                                                ui.label(
-                                                    RichText::new(&record.name).color(pal.text),
-                                                );
-                                                ui.label(
-                                                    RichText::new(format!(
-                                                        "{} · {} · {} bytes",
-                                                        record.status, record.when, record.size
-                                                    ))
-                                                    .size(12.0)
-                                                    .color(pal.dim),
-                                                );
-                                                ui.label(
-                                                    RichText::new(&record.path)
-                                                        .size(12.0)
-                                                        .color(pal.dim),
-                                                );
-                                            });
-                                        });
-                                        ui.separator();
-                                    }
-                                },
-                                Page::About => {
-                                    ui.label(
-                                        RichText::new(
-                                            "Fenovia Browser 0.4 — the window-way out of Verdvia. \
-                                             Native Rust shell, Servo engine in-process, one surface \
-                                             embedded natively in Rust.",
-                                        )
-                                        .color(pal.dim),
-                                    );
-                                },
-                                _ => {},
-                            }
-                        });
-                    });
-                });
-            });
-    }
-
-
-
-    fn draw_menu(&self, ui: &mut egui::Ui, pal: &Palette, commands: &mut Vec<Command>) {
-        Panel::right("menu")
-            .exact_size(290.0)
-            .frame(Frame::default().inner_margin(Margin::symmetric(10, 6)))
-            .show_inside(ui, |ui| {
-                Frame::default()
-                    .fill(Color32::from_rgba_unmultiplied(14, 17, 38, 235))
-                    .stroke(Stroke::new(1.0_f32, LINE))
-                    .corner_radius(CornerRadius::same(20))
-                    .inner_margin(Margin::symmetric(8, 8))
-                    .show(ui, |ui| {
-                        ui.set_width(254.0);
-                    let items: [(&str, &str, Command); 9] = [
-                        ("New tab", "Alt+T", Command::NewTab),
-                        (
-                            "Close tab",
-                            "Alt+W",
-                            Command::CloseTab(self.active_tab_index()),
-                        ),
-                        ("Find in page", "Alt+F", Command::Find(String::new())),
-                        ("Switch light or dark", "", Command::ToggleTheme),
-                        ("Bookmarks", "", Command::OpenPage(Page::Bookmarks)),
-                        ("History", "", Command::OpenPage(Page::History)),
-                        ("Downloads", "", Command::OpenPage(Page::Downloads)),
-                        ("Settings", "", Command::OpenPage(Page::Settings)),
-                        ("About Fenovia", "", Command::OpenPage(Page::About)),
-                    ];
-                    for (label, shortcut, command) in items {
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add(
-                                    Button::new(RichText::new(label).color(pal.text))
-                                        .frame(false),
-                                )
-                                .clicked()
-                            {
-                                if label == "Find in page" {
-                                    self.chrome.borrow_mut().find_open = true;
-                                } else {
-                                    commands.push(command);
-                                }
-                                self.chrome.borrow_mut().menu_open = false;
-                            }
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(RichText::new(shortcut).size(12.0).color(pal.dim));
-                            });
-                        });
+            }
+            Page::History => {
+                if history.is_empty() {
+                    lh(14.0)
+                } else {
+                    row_h_list * history.len() as f32
+                }
+            }
+            Page::Downloads => {
+                if downloads.is_empty() {
+                    lh(14.0)
+                } else {
+                    80.0 * downloads.len() as f32
+                }
+            }
+            _ => 0.0,
+        };
+        let card_h = header_h + rows_h + 28.0;
+        chrome.page_content_h = card_h + 56.0;
+        let max_scroll = (chrome.page_content_h - rect.height()).max(0.0);
+        chrome.page_scroll = chrome.page_scroll.clamp(0.0, max_scroll);
+        let card_rect = Rect::from_min_size(
+            Pos2::new(
+                rect.min.x + (rect.width() - card_w) / 2.0,
+                rect.min.y + 28.0 - chrome.page_scroll,
+            ),
+            Vec2::new(card_w, card_h),
+        );
+        glass_surface(&painter, card_rect, 26.0, pal.glass, pal);
+        let ix = card_rect.left() + 26.0;
+        let mut y = card_rect.top() + 28.0;
+        left_text(
+            &painter,
+            Pos2::new(ix, y + lh(27.0) / 2.0),
+            page.title(),
+            outfit(27.0, 500),
+            pal.text,
+        );
+        y += lh(27.0) + 14.0;
+        let border = |painter: &Painter, yy: f32| {
+            painter.line_segment(
+                [Pos2::new(ix, yy - 0.5), Pos2::new(ix + inner_w, yy - 0.5)],
+                Stroke::new(1.0_f32, pal.line),
+            );
+        };
+        match page {
+            Page::Settings => {
+                let (light_now, marks_now) = {
+                    let p = self.persisted.borrow();
+                    (p.light_theme, p.show_bookmarks_bar)
+                };
+                // Appearance + select
+                let row_h = 53.0;
+                let row = Rect::from_min_size(Pos2::new(ix, y), Vec2::new(inner_w, row_h));
+                left_text(
+                    &painter,
+                    Pos2::new(ix + 4.0, row.center().y),
+                    "Appearance",
+                    outfit(14.0, 400),
+                    pal.text,
+                );
+                let label = if light_now { "Light" } else { "Dark" };
+                let sel_w = measure(&painter, label, outfit(14.0, 400)) + 42.0;
+                let sel = Rect::from_min_size(
+                    Pos2::new(row.right() - 4.0 - sel_w, row.center().y - 14.0),
+                    Vec2::new(sel_w, 28.0),
+                );
+                paint_select(&painter, sel, label, pal);
+                if let Some(v) = vis_rect(sel, rect) {
+                    if ui.allocate_rect(v, Sense::click()).clicked() {
+                        commands.push(Command::ToggleTheme);
                     }
-                    });
-            });
-    }
-
-    fn draw_shield(&self, ui: &mut egui::Ui, pal: &Palette, commands: &mut Vec<Command>) {
-        Panel::right("shield")
-            .exact_size(290.0)
-            .frame(Frame::default().inner_margin(Margin::symmetric(10, 6)))
-            .show_inside(ui, |ui| {
-                Frame::default()
-                    .fill(Color32::from_rgba_unmultiplied(14, 17, 38, 235))
-                    .stroke(Stroke::new(1.0_f32, LINE))
-                    .corner_radius(CornerRadius::same(20))
-                    .inner_margin(Margin::symmetric(8, 8))
-                    .show(ui, |ui| {
-                        ui.set_width(254.0);
-                    ui.label(
-                        RichText::new("Privacy shield")
-                            .size(15.0)
-                            .strong()
-                            .color(pal.text),
+                }
+                border(&painter, y + row_h);
+                y += row_h;
+                // Search engine (single option in the design)
+                let row2 = Rect::from_min_size(Pos2::new(ix, y), Vec2::new(inner_w, row_h));
+                left_text(
+                    &painter,
+                    Pos2::new(ix + 4.0, row2.center().y),
+                    "Search engine",
+                    outfit(14.0, 400),
+                    pal.text,
+                );
+                let sel_w = measure(&painter, "DuckDuckGo", outfit(14.0, 400)) + 42.0;
+                let sel = Rect::from_min_size(
+                    Pos2::new(row2.right() - 4.0 - sel_w, row2.center().y - 14.0),
+                    Vec2::new(sel_w, 28.0),
+                );
+                paint_select(&painter, sel, "DuckDuckGo", pal);
+                border(&painter, y + row_h);
+                y += row_h;
+                // Toggles
+                let toggles: [(&str, &str, bool, bool); 2] = [
+                    (
+                        "Show bookmarks bar",
+                        "Below the address bar",
+                        marks_now,
+                        true,
+                    ),
+                    (
+                        "Restore tabs on start",
+                        "Reopen your last session",
+                        chrome.restore_tabs,
+                        false,
+                    ),
+                ];
+                for (i, (title, sub, on, is_marks)) in toggles.iter().enumerate() {
+                    let row_h = 62.0;
+                    let row = Rect::from_min_size(Pos2::new(ix, y), Vec2::new(inner_w, row_h));
+                    let ty = y + 12.0 + lh(14.0) / 2.0;
+                    let sy = ty + lh(14.0) / 2.0 + lh(12.0) / 2.0;
+                    left_text(
+                        &painter,
+                        Pos2::new(ix + 4.0, ty),
+                        title,
+                        outfit(14.0, 400),
+                        pal.text,
                     );
-                    let mut persisted_guard = self.persisted.borrow_mut();
-                    let persisted = &mut *persisted_guard;
-                    let rows: [(&str, &mut bool); 3] = [
-                        ("Block trackers", &mut persisted.shield_trackers),
-                        ("Block third-party cookies", &mut persisted.shield_cookies),
-                        ("Upgrade to HTTPS", &mut persisted.shield_https),
-                    ];
-                    let mut changed = false;
-                    for (label, flag) in rows {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(label).color(pal.text));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.checkbox(flag, "").changed() {
-                                    changed = true;
-                                }
-                            });
-                        });
-                        ui.separator();
+                    left_text(
+                        &painter,
+                        Pos2::new(ix + 4.0, sy),
+                        sub,
+                        outfit(12.0, 400),
+                        pal.dim,
+                    );
+                    let ccentre = Pos2::new(row.right() - 4.0 - 9.0, row.center().y);
+                    paint_checkbox(&painter, ccentre, *on, pal);
+                    if let Some(v) = vis_rect(row, rect) {
+                        if ui.allocate_rect(v, Sense::click()).clicked() {
+                            if *is_marks {
+                                commands.push(Command::ToggleBookmarksBar);
+                            } else {
+                                chrome.restore_tabs = !chrome.restore_tabs;
+                            }
+                        }
                     }
-                    drop(persisted_guard);
-                    if changed {
-                        commands.push(Command::ShieldChanged);
+                    if i == 0 {
+                        border(&painter, y + row_h);
                     }
-                    });
-            });
+                    y += row_h;
+                }
+            }
+            Page::About => {
+                let text = "Fenovia Browser 1.0.2. Pages are rendered by the Servo engine \
+                     in-process and shown here; the interface itself is one \
+                     surface shared by you and the Resident.";
+                let galley = painter.layout(text.to_owned(), outfit(14.0, 400), pal.dim, inner_w);
+                painter.galley(Pos2::new(ix, y), galley, pal.dim);
+            }
+            Page::Bookmarks => {
+                if bookmarks.is_empty() {
+                    let text = "No bookmarks yet. Press the star in the address bar to add one.";
+                    let galley =
+                        painter.layout(text.to_owned(), outfit(14.0, 400), pal.dim, inner_w);
+                    painter.galley(Pos2::new(ix, y), galley, pal.dim);
+                } else {
+                    for (i, (name, url)) in bookmarks.iter().enumerate() {
+                        let row =
+                            Rect::from_min_size(Pos2::new(ix, y), Vec2::new(inner_w, row_h_list));
+                        self.list_row(ui, &painter, rect, row, name, url, "", pal, commands);
+                        if i + 1 < bookmarks.len() {
+                            border(&painter, y + row_h_list);
+                        }
+                        y += row_h_list;
+                    }
+                }
+            }
+            Page::History => {
+                if history.is_empty() {
+                    let text = "No history yet. Pages you visit appear here.";
+                    let galley =
+                        painter.layout(text.to_owned(), outfit(14.0, 400), pal.dim, inner_w);
+                    painter.galley(Pos2::new(ix, y), galley, pal.dim);
+                } else {
+                    for (i, (title, url, when)) in history.iter().enumerate() {
+                        let row =
+                            Rect::from_min_size(Pos2::new(ix, y), Vec2::new(inner_w, row_h_list));
+                        self.list_row(ui, &painter, rect, row, title, url, when, pal, commands);
+                        if i + 1 < history.len() {
+                            border(&painter, y + row_h_list);
+                        }
+                        y += row_h_list;
+                    }
+                }
+            }
+            Page::Downloads => {
+                if downloads.is_empty() {
+                    let text = "No downloads yet. Files you save appear here.";
+                    let galley =
+                        painter.layout(text.to_owned(), outfit(14.0, 400), pal.dim, inner_w);
+                    painter.galley(Pos2::new(ix, y), galley, pal.dim);
+                } else {
+                    for (i, record) in downloads.iter().enumerate() {
+                        let row_h = 80.0;
+                        let row = Rect::from_min_size(Pos2::new(ix, y), Vec2::new(inner_w, row_h));
+                        let initial = record
+                            .name
+                            .chars()
+                            .next()
+                            .unwrap_or('F')
+                            .to_uppercase()
+                            .to_string();
+                        draw_favicon(
+                            &painter,
+                            Pos2::new(row.left() + 4.0 + 9.0, row.center().y),
+                            18.0,
+                            &initial,
+                            pal,
+                        );
+                        let tx = row.left() + 4.0 + 18.0 + 12.0;
+                        let avail = (row.right() - 4.0 - tx).max(0.0);
+                        let ty = y + 12.0 + lh(14.0) / 2.0;
+                        let sy = ty + lh(14.0) / 2.0 + lh(12.0) / 2.0;
+                        let py = sy + lh(12.0) / 2.0 + lh(12.0) / 2.0;
+                        left_text(
+                            &painter,
+                            Pos2::new(tx, ty),
+                            &fit_text(&painter, &record.name, outfit(14.0, 400), avail),
+                            outfit(14.0, 400),
+                            pal.text,
+                        );
+                        let meta = format!(
+                            "{} · {} · {} bytes",
+                            record.status, record.when, record.size
+                        );
+                        left_text(
+                            &painter,
+                            Pos2::new(tx, sy),
+                            &fit_text(&painter, &meta, outfit(12.0, 400), avail),
+                            outfit(12.0, 400),
+                            pal.dim,
+                        );
+                        left_text(
+                            &painter,
+                            Pos2::new(tx, py),
+                            &fit_text(&painter, &record.path, outfit(12.0, 400), avail),
+                            outfit(12.0, 400),
+                            pal.dim,
+                        );
+                        if i + 1 < downloads.len() {
+                            border(&painter, y + row_h);
+                        }
+                        y += row_h;
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
-    fn draw_find(
+    fn draw_menu_pop(
         &self,
-        ui: &mut egui::Ui,
+        ctx: &egui::Context,
         pal: &Palette,
         chrome: &mut Chrome,
         commands: &mut Vec<Command>,
-    ) {
-        Panel::right("find")
-            .exact_size(290.0)
-            .frame(Frame::default().inner_margin(Margin::symmetric(10, 6)))
-            .show_inside(ui, |ui| {
-                Frame::default()
-                    .fill(Color32::from_rgba_unmultiplied(14, 17, 38, 235))
-                    .stroke(Stroke::new(1.0_f32, LINE))
-                    .corner_radius(CornerRadius::same(20))
-                    .inner_margin(Margin::symmetric(8, 8))
-                    .show(ui, |ui| {
-                        ui.set_width(254.0);
-                    ui.horizontal(|ui| {
-                        let field = ui.add_sized(
-                            Vec2::new(180.0, 28.0),
-                            TextEdit::singleline(&mut chrome.find_text)
-                                .id(Id::new("findinput"))
-                                .hint_text("Find in page"),
+        _top_h: f32,
+    ) -> Option<Rect> {
+        let items: [(&str, &str, Command); 9] = [
+            ("New tab", "Alt+T", Command::NewTab),
+            (
+                "Close tab",
+                "Alt+W",
+                Command::CloseTab(self.active_tab_index()),
+            ),
+            ("Find in page", "Alt+F", Command::Find(String::new())),
+            ("Switch light or dark", "", Command::ToggleTheme),
+            ("Bookmarks", "", Command::OpenPage(Page::Bookmarks)),
+            ("History", "", Command::OpenPage(Page::History)),
+            ("Downloads", "", Command::OpenPage(Page::Downloads)),
+            ("Settings", "", Command::OpenPage(Page::Settings)),
+            ("About Fenovia", "", Command::OpenPage(Page::About)),
+        ];
+        let pop_w = 270.0f32;
+        let pop_h = 8.0 + 9.0 * 34.0 + 8.0;
+        let margin = 28.0f32;
+        let content = ctx.content_rect();
+        let px = content.max.x - 10.0 - pop_w;
+        let py = content.min.y + 104.0;
+        let mut result = None;
+        egui::Area::new(Id::new("fenovia-menu"))
+            .order(Order::Foreground)
+            .fixed_pos(Pos2::new(px - margin, py - 8.0))
+            .constrain(false)
+            .show(ctx, |ui| {
+                let (area_rect, _) = ui.allocate_exact_size(
+                    Vec2::new(pop_w + 2.0 * margin, pop_h + 16.0),
+                    Sense::hover(),
+                );
+                let pop_rect = Rect::from_min_size(
+                    Pos2::new(area_rect.left() + margin, area_rect.top() + 8.0),
+                    Vec2::new(pop_w, pop_h),
+                );
+                glass_surface(ui.painter(), pop_rect, 20.0, pal.pop, pal);
+                let mut y = pop_rect.top() + 8.0;
+                for (label, shortcut, cmd) in items {
+                    let row = Rect::from_min_size(
+                        Pos2::new(pop_rect.left() + 8.0, y),
+                        Vec2::new(pop_w - 16.0, 34.0),
+                    );
+                    let resp = ui.allocate_rect(row, Sense::click_and_drag());
+                    if resp.hovered() {
+                        rounded_fill(ui.painter(), row, 12.0, pal.raise);
+                    }
+                    left_text(
+                        ui.painter(),
+                        Pos2::new(row.left() + 10.0, row.center().y),
+                        label,
+                        outfit(14.0, 400),
+                        pal.text,
+                    );
+                    if !shortcut.is_empty() {
+                        let f = outfit(12.0, 400);
+                        let w = measure(ui.painter(), shortcut, f.clone());
+                        left_text(
+                            ui.painter(),
+                            Pos2::new(row.right() - 10.0 - w, row.center().y),
+                            shortcut,
+                            f,
+                            pal.dim,
                         );
-                        if field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                            commands.push(Command::Find(chrome.find_text.clone()));
+                    }
+                    if resp.clicked() {
+                        if label == "Find in page" {
+                            chrome.find_open = true;
+                        } else {
+                            commands.push(cmd);
                         }
-                        if ui
-                            .add(Button::new(RichText::new("×").color(pal.dim)).frame(false))
-                            .clicked()
-                        {
-                            chrome.find_open = false;
-                        }
-                    });
-                    });
+                        chrome.menu_open = false;
+                    }
+                    y += 34.0;
+                }
+                result = Some(pop_rect);
             });
+        result
     }
-}
 
-fn truncate(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        text.to_string()
-    } else {
-        format!("{}…", text.chars().take(max).collect::<String>())
+    fn draw_shield_pop(
+        &self,
+        ctx: &egui::Context,
+        pal: &Palette,
+        _chrome: &mut Chrome,
+        commands: &mut Vec<Command>,
+        _top_h: f32,
+    ) -> Option<Rect> {
+        let flags = {
+            let p = self.persisted.borrow();
+            [p.shield_trackers, p.shield_cookies, p.shield_https]
+        };
+        let labels = [
+            "Block trackers",
+            "Block third-party cookies",
+            "Upgrade to HTTPS",
+        ];
+        let pop_w = 270.0f32;
+        let pop_h = 8.0 + 34.0 + 3.0 * 45.0 + 8.0;
+        let margin = 28.0f32;
+        let content = ctx.content_rect();
+        let px = content.max.x - 10.0 - pop_w;
+        let py = content.min.y + 104.0;
+        let mut result = None;
+        egui::Area::new(Id::new("fenovia-shield"))
+            .order(Order::Foreground)
+            .fixed_pos(Pos2::new(px - margin, py - 8.0))
+            .constrain(false)
+            .show(ctx, |ui| {
+                let (area_rect, _) = ui.allocate_exact_size(
+                    Vec2::new(pop_w + 2.0 * margin, pop_h + 16.0),
+                    Sense::hover(),
+                );
+                let pop_rect = Rect::from_min_size(
+                    Pos2::new(area_rect.left() + margin, area_rect.top() + 8.0),
+                    Vec2::new(pop_w, pop_h),
+                );
+                glass_surface(ui.painter(), pop_rect, 20.0, pal.pop, pal);
+                let ix = pop_rect.left() + 8.0;
+                let iw = pop_w - 16.0;
+                left_text(
+                    ui.painter(),
+                    Pos2::new(ix + 10.0, pop_rect.top() + 8.0 + 17.0),
+                    "Privacy shield",
+                    outfit(15.0, 600),
+                    pal.text,
+                );
+                let mut y = pop_rect.top() + 8.0 + 34.0;
+                for (i, (label, on)) in labels.iter().zip(flags.iter()).enumerate() {
+                    let row = Rect::from_min_size(Pos2::new(ix, y), Vec2::new(iw, 45.0));
+                    left_text(
+                        ui.painter(),
+                        Pos2::new(ix + 4.0, row.center().y),
+                        label,
+                        outfit(14.0, 400),
+                        pal.text,
+                    );
+                    let ccentre = Pos2::new(row.right() - 4.0 - 9.0, row.center().y);
+                    paint_checkbox(ui.painter(), ccentre, *on, pal);
+                    if ui.allocate_rect(row, Sense::click_and_drag()).clicked() {
+                        let mut p = self.persisted.borrow_mut();
+                        match i {
+                            0 => p.shield_trackers = !p.shield_trackers,
+                            1 => p.shield_cookies = !p.shield_cookies,
+                            _ => p.shield_https = !p.shield_https,
+                        }
+                        drop(p);
+                        commands.push(Command::ShieldChanged);
+                    }
+                    if i < 2 {
+                        ui.painter().line_segment(
+                            [
+                                Pos2::new(ix, y + 45.0 - 0.5),
+                                Pos2::new(ix + iw, y + 45.0 - 0.5),
+                            ],
+                            Stroke::new(1.0_f32, pal.line),
+                        );
+                    }
+                    y += 45.0;
+                }
+                result = Some(pop_rect);
+            });
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_find_pop(
+        &self,
+        ctx: &egui::Context,
+        pal: &Palette,
+        chrome: &mut Chrome,
+        commands: &mut Vec<Command>,
+        top_h: f32,
+        page: Page,
+        bookmarks: &[(String, String)],
+        history: &[(String, String, String)],
+    ) {
+        let query = chrome.find_text.trim().to_lowercase();
+        let hits = if query.is_empty() {
+            String::new()
+        } else {
+            let mut hay = String::new();
+            match page {
+                Page::Bookmarks => {
+                    for (n, u) in bookmarks {
+                        hay.push_str(&format!("{n} {u} "));
+                    }
+                }
+                Page::History => {
+                    for (t, u, w) in history {
+                        hay.push_str(&format!("{t} {u} {w} "));
+                    }
+                }
+                Page::Settings => {
+                    hay.push_str("Settings Appearance Dark Light Search engine DuckDuckGo Show bookmarks bar Below the address bar Restore tabs on start Reopen your last session");
+                }
+                Page::About => {
+                    hay.push_str(
+                        "About Fenovia Fenovia Browser Pages are rendered by the Servo engine",
+                    );
+                }
+                Page::Downloads => {
+                    let p = self.persisted.borrow();
+                    hay.push_str("Downloads");
+                    for d in &p.downloads {
+                        hay.push_str(&format!(" {} {} {}", d.name, d.path, d.status));
+                    }
+                }
+                Page::NewTab => {
+                    hay.push_str("Fenovia Search the web");
+                    for (n, u) in bookmarks {
+                        hay.push_str(&format!(" {n} {u}"));
+                    }
+                }
+                Page::Web => {}
+            }
+            let count = hay.to_lowercase().matches(&query).count();
+            if count > 0 {
+                format!("{count} found")
+            } else {
+                String::new()
+            }
+        };
+        let hits_w = if hits.is_empty() {
+            0.0
+        } else {
+            measure(
+                &ctx.layer_painter(LayerId::new(Order::Foreground, Id::new("fenovia-hits"))),
+                &hits,
+                outfit(14.0, 400),
+            ) + 6.0
+        };
+        let pop_w = 12.0 + 170.0 + 6.0 + hits_w + 18.0 + 12.0;
+        let pop_h = 34.0f32;
+        let margin = 28.0f32;
+        let content = ctx.content_rect();
+        let px = content.max.x - 14.0 - pop_w;
+        let py = content.min.y + top_h + 10.0;
+        egui::Area::new(Id::new("fenovia-find"))
+            .order(Order::Foreground)
+            .fixed_pos(Pos2::new(px - margin, py - 8.0))
+            .constrain(false)
+            .show(ctx, |ui| {
+                let (area_rect, _) = ui.allocate_exact_size(
+                    Vec2::new(pop_w + 2.0 * margin, pop_h + 16.0),
+                    Sense::hover(),
+                );
+                let pop_rect = Rect::from_min_size(
+                    Pos2::new(area_rect.left() + margin, area_rect.top() + 8.0),
+                    Vec2::new(pop_w, pop_h),
+                );
+                glass_surface(ui.painter(), pop_rect, 20.0, pal.pop, pal);
+                let input_rect = Rect::from_min_size(
+                    Pos2::new(pop_rect.left() + 12.0, pop_rect.top() + 2.0),
+                    Vec2::new(170.0, pop_h - 4.0),
+                );
+                let field = {
+                    let edit = TextEdit::singleline(&mut chrome.find_text)
+                        .id(Id::new("findinput"))
+                        .hint_text("Find in page")
+                        .vertical_align(Align::Center)
+                        .font(outfit(14.0, 400))
+                        .text_color(pal.text)
+                        .frame(Frame::default());
+                    ui.put(input_rect, edit)
+                };
+                if field.changed() && !chrome.find_text.is_empty() {
+                    commands.push(Command::Find(chrome.find_text.clone()));
+                }
+                if field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    commands.push(Command::Find(chrome.find_text.clone()));
+                }
+                if !hits.is_empty() {
+                    left_text(
+                        ui.painter(),
+                        Pos2::new(input_rect.right() + 6.0, pop_rect.center().y),
+                        &hits,
+                        outfit(14.0, 400),
+                        pal.dim,
+                    );
+                }
+                let close_rect = Rect::from_center_size(
+                    Pos2::new(pop_rect.right() - 12.0 - 9.0, pop_rect.center().y),
+                    Vec2::new(18.0, 18.0),
+                );
+                let resp = ui.allocate_rect(close_rect, Sense::click());
+                draw_icon(
+                    ui.painter(),
+                    close_rect.center(),
+                    18.0,
+                    Icon::Close,
+                    pal.text,
+                );
+                if resp.clicked() {
+                    chrome.find_open = false;
+                    chrome.find_text.clear();
+                }
+            });
     }
 }
 
@@ -1896,8 +2365,8 @@ impl ApplicationHandler<WakerEvent> for App {
         let offscreen = Rc::new(window_context.offscreen_context(inner_size));
 
         let egui = EguiGlow::new(event_loop, offscreen.glow_gl_api(), None, None, false);
-        egui.egui_ctx
-            .set_visuals(egui::Visuals::dark());
+        egui.egui_ctx.set_visuals(egui::Visuals::dark());
+        egui.egui_ctx.set_fonts(theme::font_definitions());
         egui.egui_ctx.options_mut(|options| {
             options.zoom_with_keyboard = false;
         });
@@ -1917,6 +2386,7 @@ impl ApplicationHandler<WakerEvent> for App {
             active: Cell::new(0),
             chrome: RefCell::new(Chrome {
                 toolbar_height: 128.0,
+                restore_tabs: true,
                 ..Default::default()
             }),
             persisted: RefCell::new(load_persisted()),
@@ -2004,31 +2474,39 @@ impl ApplicationHandler<WakerEvent> for App {
         let over_chrome = (cursor.y as f32 / scale) < toolbar_height
             || state.chrome.borrow().menu_open
             || state.chrome.borrow().shield_open
-            || state.chrome.borrow().find_open
-;
+            || state.chrome.borrow().find_open;
         let location_focused = state.chrome.borrow().location_focused;
 
         match &event {
             WindowEvent::CursorMoved { position, .. } => {
                 state.cursor.set(*position);
                 // egui always sees moves (hover states); page sees them below chrome.
-                let _ = state.egui.borrow_mut().on_window_event(&state.window, &event);
+                let _ = state
+                    .egui
+                    .borrow_mut()
+                    .on_window_event(&state.window, &event);
                 if !over_chrome {
                     state.send_mouse_move(*position, toolbar_height, scale);
                 }
                 state.window.request_redraw();
-            },
+            }
             WindowEvent::CursorLeft { .. } => {
                 state.with_active_webview(|webview| {
                     webview.notify_input_event(InputEvent::MouseLeftViewport(
                         MouseLeftViewportEvent::default(),
                     ))
                 });
-            },
-            WindowEvent::MouseInput { state: element_state, button, .. } => {
+            }
+            WindowEvent::MouseInput {
+                state: element_state,
+                button,
+                ..
+            } => {
                 if over_chrome {
-                    let response =
-                        state.egui.borrow_mut().on_window_event(&state.window, &event);
+                    let response = state
+                        .egui
+                        .borrow_mut()
+                        .on_window_event(&state.window, &event);
                     if response.repaint {
                         state.window.request_redraw();
                     }
@@ -2045,34 +2523,49 @@ impl ApplicationHandler<WakerEvent> for App {
                         ElementState::Pressed => MouseButtonAction::Down,
                         ElementState::Released => MouseButtonAction::Up,
                     };
-                    let point: DevicePoint = Point2D::new(
-                        cursor.x as f32,
-                        cursor.y as f32 - toolbar_height * scale,
-                    );
+                    let point: DevicePoint =
+                        Point2D::new(cursor.x as f32, cursor.y as f32 - toolbar_height * scale);
                     state.with_active_webview(|webview| {
                         webview.set_focused(true);
-                        webview.notify_input_event(InputEvent::MouseButton(
-                            MouseButtonEvent::new(action, mouse_button, point.into()),
-                        ))
+                        webview.notify_input_event(InputEvent::MouseButton(MouseButtonEvent::new(
+                            action,
+                            mouse_button,
+                            point.into(),
+                        )))
                     });
                 }
-            },
+            }
             WindowEvent::MouseWheel { delta, .. } => {
                 if over_chrome {
-                    let _ = state.egui.borrow_mut().on_window_event(&state.window, &event);
+                    let _ = state
+                        .egui
+                        .borrow_mut()
+                        .on_window_event(&state.window, &event);
+                } else if state
+                    .tabs
+                    .borrow()
+                    .get(state.active_tab_index())
+                    .map(|t| t.page)
+                    != Some(Page::Web)
+                {
+                    let dy = match delta {
+                        MouseScrollDelta::LineDelta(_, dy) => *dy * 76.0,
+                        MouseScrollDelta::PixelDelta(d) => d.y as f32,
+                    };
+                    let mut c = state.chrome.borrow_mut();
+                    c.page_scroll = (c.page_scroll - dy).max(0.0);
+                    drop(c);
                 } else {
                     let (delta_x, delta_y, mode) = match delta {
                         MouseScrollDelta::LineDelta(dx, dy) => {
                             ((dx * 76.0) as f64, (dy * 76.0) as f64, WheelMode::DeltaLine)
-                        },
+                        }
                         MouseScrollDelta::PixelDelta(delta) => {
                             (delta.x, delta.y, WheelMode::DeltaPixel)
-                        },
+                        }
                     };
-                    let point: DevicePoint = Point2D::new(
-                        cursor.x as f32,
-                        cursor.y as f32 - toolbar_height * scale,
-                    );
+                    let point: DevicePoint =
+                        Point2D::new(cursor.x as f32, cursor.y as f32 - toolbar_height * scale);
                     state.with_active_webview(|webview| {
                         webview.notify_input_event(InputEvent::Wheel(WheelEvent::new(
                             WheelDelta {
@@ -2086,12 +2579,17 @@ impl ApplicationHandler<WakerEvent> for App {
                         )))
                     });
                 }
-            },
+            }
             WindowEvent::ModifiersChanged(modifiers) => {
                 state.modifiers.set(modifiers.state());
-                let _ = state.egui.borrow_mut().on_window_event(&state.window, &event);
-            },
-            WindowEvent::KeyboardInput { event: key_event, .. } => {
+                let _ = state
+                    .egui
+                    .borrow_mut()
+                    .on_window_event(&state.window, &event);
+            }
+            WindowEvent::KeyboardInput {
+                event: key_event, ..
+            } => {
                 // Browser shortcuts first.
                 let mods = state.modifiers.get();
                 if key_event.state == ElementState::Pressed {
@@ -2100,48 +2598,48 @@ impl ApplicationHandler<WakerEvent> for App {
                         WKey::Character(c) if mods.alt_key() && c.as_str() == "t" => {
                             state.apply(Command::NewTab);
                             true
-                        },
+                        }
                         WKey::Character(c) if mods.alt_key() && c.as_str() == "w" => {
                             state.apply(Command::CloseTab(state.active_tab_index()));
                             true
-                        },
+                        }
                         WKey::Character(c) if mods.alt_key() && c.as_str() == "f" => {
                             state.chrome.borrow_mut().find_open = true;
                             true
-                        },
+                        }
                         WKey::Character(c) if mods.alt_key() && c.as_str() == "l" => {
                             state.chrome.borrow_mut().location_focused = true;
                             true
-                        },
+                        }
                         WKey::Named(NamedKey::ArrowLeft) if mods.alt_key() => {
                             state.apply(Command::Back);
                             true
-                        },
+                        }
                         WKey::Named(NamedKey::ArrowRight) if mods.alt_key() => {
                             state.apply(Command::Forward);
                             true
-                        },
+                        }
                         WKey::Character(c) if mods.control_key() && c.as_str() == "r" => {
                             state.apply(Command::Reload);
                             true
-                        },
+                        }
                         WKey::Character(c)
                             if mods.control_key() && (c.as_str() == "=" || c.as_str() == "+") =>
                         {
                             state.apply(Command::Zoom(1.1));
                             true
-                        },
+                        }
                         WKey::Character(c) if mods.control_key() && c.as_str() == "-" => {
                             state.apply(Command::Zoom(0.9));
                             true
-                        },
+                        }
                         WKey::Named(NamedKey::Escape) => {
                             let mut chrome = state.chrome.borrow_mut();
                             chrome.menu_open = false;
                             chrome.shield_open = false;
                             chrome.find_open = false;
                             true
-                        },
+                        }
                         _ => false,
                     };
                     if handled {
@@ -2156,8 +2654,10 @@ impl ApplicationHandler<WakerEvent> for App {
                     .map(|t| t.page)
                     .unwrap_or(Page::NewTab);
                 if location_focused || active_page != Page::Web {
-                    let response =
-                        state.egui.borrow_mut().on_window_event(&state.window, &event);
+                    let response = state
+                        .egui
+                        .borrow_mut()
+                        .on_window_event(&state.window, &event);
                     if response.repaint {
                         state.window.request_redraw();
                     }
@@ -2168,10 +2668,13 @@ impl ApplicationHandler<WakerEvent> for App {
                         webview.notify_input_event(InputEvent::Keyboard(keyboard_event))
                     });
                 }
-            },
+            }
             _ => {
-                let _ = state.egui.borrow_mut().on_window_event(&state.window, &event);
-            },
+                let _ = state
+                    .egui
+                    .borrow_mut()
+                    .on_window_event(&state.window, &event);
+            }
         }
         state.window.request_redraw();
     }

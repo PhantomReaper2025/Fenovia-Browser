@@ -1,6 +1,6 @@
 # Fenovia architecture
 
-This document describes release **1.2.0** (2026-12-24). Fenovia is Verdvia's
+This document describes release **1.3.0** (2026-12-24). Fenovia is Verdvia's
 browser: a single native Rust process embedding Servo for web rendering and
 drawing Phantom's liquid-glass chrome in egui over it. The old 0.2-era
 `fenovia.py` / `servoshell --headless` process boundary is gone. For the
@@ -25,15 +25,23 @@ prioritized list of what is still missing, see
 │        │        └── offscreen GL render → window GL context                     │
 │        │                                                                        │
 │        ├── downloads.rs  DownloadManager (worker threads, ureq+rustls)          │
-│        └── storage.rs    atomic JSON state (state.json)                         │
+│        ├── storage.rs    atomic JSON state (state.json)                         │
+│        └── page_error.rs PageError/ErrorKind model (error + crash state)         │
 └─────────────────────────────────────────────────────────────────────────────────┘
 ```
 
 Modules:
 
 - `main.rs` — window/event loop, `AppState`, `Tab`, `Chrome`, `Persisted`,
-  commands, Servo delegate, chrome/internal-page drawing, input/focus/IME
-  routing, CLI handling.
+  commands, Servo delegates, shared HTTPS-first policy application and
+  one-shot fallback, native error page/retry/back/crash recovery, chrome/
+  internal-page/error-page drawing, input/focus/IME routing, CLI handling.
+- `page_error.rs` — pure `ErrorKind { Load, Certificate,
+  HttpsFallbackFailed, Crash }` and `PageError { url, retry_url, kind,
+  detail }` model: constructors, exact Servo error-title mapping, headings/
+  messages/action labels, and crash-detail sanitization (control chars/
+  newlines collapsed, 160-char cap with `…`). Unit-tested without window or
+  engine state.
 - `liquid.rs` — the design's WebGL liquid shader ported to a glow
   `PaintCallback` using GLSL `#version 150 core`.
 - `theme.rs` — dark/light `Palette`, Outfit font definitions from embedded
@@ -45,7 +53,9 @@ Modules:
   `NOTICE.md`).
 - `storage.rs` — paths, crash-safe JSON writes, corrupt-state backup.
 - `url_util.rs` — address normalization, search engines, download-URL
-  detection, percent-decoding, filename sanitization and unique paths.
+  detection, percent-decoding, filename sanitization and unique paths,
+  local-host detection (`is_local_host`), and the shared HTTPS-first policy
+  (`SecureTarget`, `navigation_host_key`, `secure_navigation_target`).
   Tracker-host matching moved to `filters.rs` in 1.2.0.
 - `filters.rs` — request filter engine: bundled curated domain list, ABP/uBO
   subset parser, dynamic-programming URL matcher, options, exceptions, user
@@ -86,10 +96,14 @@ Startup:
    the cookie shield is enabled.
 5. With no CLI URLs: if `restore_tabs` is false or the saved session is
    empty, one New tab is opened; otherwise each saved entry is reopened as
-   a native page or web tab, and `session_active` is restored. With CLI
-   URLs: each argument is normalized; download-extension URLs open a
-   Downloads tab and start a download; `fenovia://...` internal addresses
-   open that native page; everything else opens a web tab.
+   a native page or web tab, and `session_active` is restored. Web entries
+   opened through `new_tab` go through the shared HTTPS-first policy (per-
+   session downgraded hosts are honored). With CLI URLs: each argument is
+   normalized; download-extension URLs open a Downloads tab and start a
+   download; `fenovia://...` internal addresses open that native page;
+   everything else opens a web tab through `new_tab`, which applies the
+   same shared HTTPS-first policy. Reopened closed web tabs also use
+   `new_tab` and the shared policy.
 6. Focus is synchronized, the window title is updated, the session is saved,
    and `App::Initial` becomes `App::Running`.
 
@@ -125,8 +139,9 @@ Inside `draw()`:
   at `8` in still mode), and normalized pointer position. The visible rect
   narrows to the top chrome band (`full.min.y .. full.min.y + top_h`, where
   `top_h` is the 52 px strip + 56 px toolbar + optional 33 px marks) on an
-  active `Page::Web` tab because the opaque WebView blit covers
-  `content_rect` below; otherwise it is the full rect. `liquid.rs`
+  active `Page::Web` tab **with no active error** because the opaque WebView
+  blit covers `content_rect` below; otherwise (internal pages and the native
+  error page) it is the full rect. `liquid.rs`
   compiles/links a GLSL `#version 150 core` program once per thread-local
   GL context (a simple full-screen triangle; vertex `in vec2 a`, explicit
   `out vec4 frag_color` instead of WebGL-style `attribute`/`precision
@@ -146,26 +161,34 @@ Inside `draw()`:
   bookmarks bar (33 px), floating menu and shield popups (270 px), a
   dynamic-width find popup (~218 px + hit text), and internal pages. Layout
   is manual with absolute rects and `<700px` rules.
-- If the active tab is `Page::Web`, `paint_webview` computes the content
-  rect in physical pixels from the egui `pixels_per_point`, resizes the
-  WebView when the size changed, applies the tab's zoom if it differs from
-  `webview.page_zoom()`, and calls `webview.paint()` into the offscreen
-  context only when `tab.needs_paint` (or a size change) is set, presenting
-  that offscreen context and incrementing `frames_painted`. It then adds a
-  background-layer `PaintCallback` that calls `render_to_parent_callback()`
-  to blit the offscreen image into the parent window under the egui chrome.
-  `paint_frame` increments `frames_drawn` each frame.
+- If the active tab is `Page::Web` **and `tab.error` is `None`**,
+  `paint_webview` computes the content rect in physical pixels from the egui
+  `pixels_per_point`, resizes the WebView when the size changed, applies the
+  tab's zoom if it differs from `webview.page_zoom()`, and calls
+  `webview.paint()` into the offscreen context only when `tab.needs_paint`
+  (or a size change) is set, presenting that offscreen context and
+  incrementing `frames_painted`. It then adds a background-layer
+  `PaintCallback` that calls `render_to_parent_callback()` to blit the
+  offscreen image into the parent window under the egui chrome. If
+  `tab.error` is `Some(PageError)`, the draw branch does **not** call
+  `paint_webview`; the WebView is hidden/unfocused by `sync_webview_focus`
+  and the content rect draws the native error page instead (see "Error
+  pages and crash recovery"). `paint_frame` increments `frames_drawn` each
+  frame.
 - Native internal pages (`NewTab`, `Settings`, `History`, `Bookmarks`,
   `Downloads`, `About`) are pure egui; they are not Servo documents and do
-  not require a WebView. `Page::from_address` maps `fenovia://...` strings to
-  these variants. Each tab still owns an initialized WebView used when the
-  tab switches to a web URL.
+  not require a WebView. The native error page is likewise pure egui drawn
+  in the content rect of a `Page::Web` tab. `Page::from_address` maps
+  `fenovia://...` strings to the internal variants. Each tab still owns an
+  initialized WebView used when the tab switches to a web URL.
 
 Only the active tab is painted into the visible content rect. Other tabs'
 WebViews remain alive but hidden (see "Background WebView throttling and
 occlusion" below); hidden/internal WebView frame-ready callbacks are
 counted and ignored rather than setting paint state or requesting redraws.
-There is no full engine suspension in Servo 0.9: hidden WebViews still run
+A tab with an active `PageError` is also hidden/unfocused and its frame-
+ready callbacks are ignored; its native error page is drawn by egui. There
+is no full engine suspension in Servo 0.9: hidden WebViews still run
 network requests and timers at a ~1 Hz minimum, and their content is not
 painted until activated; activating a tab marks it dirty and redraws it.
 
@@ -203,7 +226,11 @@ Runtime-only state:
 - `Tab`: `webview`, `id`, `page`, `title: Arc<str>`, `url`, `zoom` (default
   1.0, clamped 0.3–3.0 by zoom commands; not persisted), `needs_paint`,
   `focused`, `shown` (both initialized to Servo's `true, true` defaults),
-  pixel `size`.
+  pixel `size`, `https_fallback: Option<HttpsFallback>` and
+  `fallback_in_progress: bool` (one-shot HTTPS→HTTP fallback tracking), and
+  `error: Option<PageError>` (active native error state). `HttpsFallback`
+  stores the original HTTP `Url`, the upgraded `Url`, and the normalized
+  `host_key`; all of these are runtime-only and not persisted.
 - `Chrome`: location text plus `location_dirty`, focus request flags for
   location/new-tab search/find, `search_text`, `find_text`, popup open
   booleans and rects, `toolbar_height`, blob animation state, loading sweep
@@ -213,23 +240,27 @@ Runtime-only state:
   modifiers and cursor, `UserContentManager`, cookie script handle,
   `filters: FilterList`, session-only `blocked: Cell<u64>` (incremented
   once per matching filter interception callback — see "Request filters"),
-  closed flag, window focus flag, `occluded: Cell<bool>` (fed by
-  `WindowEvent::Occluded`), `pressed_web: Option<(WebViewId,
-  ServoMouseButton)>`, `pointer_in_page`, `ime_composing`, and session
-  frame counters `frames_drawn`, `frames_painted`, `frames_ready_active`,
+  session-only `https_downgraded: RefCell<HashSet<String>>` (normalized
+  host keys downgraded for this process only), `test_error_injected:
+  Cell<bool>` (one-shot synthetic error injection), closed flag, window
+  focus flag, `occluded: Cell<bool>` (fed by `WindowEvent::Occluded`),
+  `pressed_web: Option<(WebViewId, ServoMouseButton)>`,
+  `pointer_in_page`, `ime_composing`, and session frame counters
+  `frames_drawn`, `frames_painted`, `frames_ready_active`,
   `frames_ready_ignored`, plus `stats_next` for 5-second diagnostics.
 
 `sync_chrome_location` only updates the address bar when `location_dirty` is
 false. Blurring the location field clears dirty and restores the current
 tab's URL/address. `sync_webview_focus` computes
 `suspended = occluded || window.is_minimized() == Some(true)` and gives
-visibility and focus only to the active `Page::Web` tab when not suspended:
-it calls `WebView::show()`/`hide()` and `set_focused()` only when a tab's
+visibility and focus only to the active `Page::Web` tab with no active
+error (`tab.error.is_none()`) when not suspended: it calls
+`WebView::show()`/`hide()` and `set_focused()` only when a tab's
 `shown`/`focused` state changed. Showing a tab marks `needs_paint` and
 requests a redraw. It runs after new tab, navigation, activation, close,
-load-status, focus, occlusion, and resize events, and at startup. Window
-title is `"<active tab title> — Fenovia"` when a title exists, otherwise
-`Fenovia`.
+load-status, crash/error, focus, occlusion, and resize events, and at
+startup. Window title is `"<active tab title> — Fenovia"` when a title
+exists, otherwise `Fenovia`.
 
 ## Commands and navigation
 
@@ -237,33 +268,48 @@ UI interactions push `Command` values, applied after the draw pass:
 
 - `Navigate(address)` → `navigate_active`; `NewTab`; `CloseTab(index)`;
   `ReopenClosedTab`; `CycleTab(delta)`; `ActivateTab(index)`;
-  `Back`/`Forward`/`Reload`/`HardReload` (reload is the same call for both);
-  `Home`; `ToggleBookmark`; `OpenPage(Page)`; window minimize/maximize/
+  `Back`/`Forward`/`Reload`/`HardReload` (reload is the same call for both,
+  and Back/Reload/HardReload route to the active error actions when a
+  native error is shown); `ErrorRetry`/`ErrorBack`; `Home`;
+  `ToggleBookmark`; `OpenPage(Page)`; window minimize/maximize/
   close/fullscreen; `ToggleTheme`; `ToggleBookmarksBar`;
   `ToggleRestoreTabs`; `CycleSearchEngine`; `Find(text)`;
   `DownloadCurrent`; `CancelDownload(path)`; `RemoveDownload(path)`;
   `ClearHistory`; `Zoom(factor)`; `ZoomReset`; `ShieldChanged`.
 
 `apply` excludes a small set of transient commands from `save_session`
-(find, zoom/reset, back/forward/reload, download cancel/remove,
-minimize/maximize/fullscreen); everything else, including `WindowClose`,
-triggers `save_session`.
+(find, zoom/reset, back/forward/reload, error retry/back, download
+cancel/remove, minimize/maximize/fullscreen); everything else, including
+`WindowClose`, triggers `save_session`.
 
 `navigate_active` is the central in-window navigation path:
 
 1. `url_util::normalize_address(address, search_engine)`.
-2. If the HTTPS shield is on, parse the result; for `http` URLs whose host
-   is not `is_local_host`, set scheme to `https` and drop an explicit `:80`
-   port.
-3. If `is_download_url` matches the path's last segment against the known
-   extension list, start a download and navigate to `fenovia://downloads`.
+2. Apply the shared HTTPS-first policy through `secure_target` /
+   `url_util::secure_navigation_target(url, shield_https,
+   &https_downgraded)`: non-local `http` URLs upgrade to `https` and drop
+   an explicit `:80` port unless the host is in the session downgrade set
+   or the HTTPS shield is off (see "HTTPS-first navigation policy").
+3. If `is_download_url` matches the upgraded target's last path segment
+   against the known extension list, start a download for the upgraded URL
+   (preliminary upgrade parity) and navigate to `fenovia://downloads`.
 4. If the address is a `fenovia://` internal page, switch the active tab's
-   `page`/`title` without loading a WebView URL.
-5. Otherwise parse the URL, switch the tab to `Page::Web`, set URL and a
-   host-derived title, call `webview.load(url)`, reapply non-default zoom,
-   and record provenance.
+   `page`/`title` without loading a WebView URL (clearing any error/fallback
+   state).
+5. Otherwise parse the target URL, switch the tab to `Page::Web`, set URL
+   and a host-derived title, clear error state, store the one-shot
+   `HttpsFallback` metadata, call `webview.load(url)`, reapply non-default
+   zoom, and record provenance.
 6. Clear dirty/overlay/scroll state, kick the loading sweep, sync focus and
    title, request a redraw.
+
+`Back` calls `back_from_error()` when an error is active; `Reload` and
+`HardReload` call `retry_active_error()` when an error is active;
+`Forward` is ignored in error state. `ErrorRetry` clears the error/fallback
+state, applies the shared policy to the error's `retry_url`, loads it, and
+records provenance; `ErrorBack` clears the error and calls `go_back(1)`
+only when the WebView `can_go_back()` (the Back pill is disabled and a
+no-op otherwise).
 
 `normalize_address` rules live in `url_util.rs`: empty → `fenovia://newtab`;
 accepted schemes (`http`, `https`, `fenovia`, `file`, `about`) are
@@ -279,6 +325,137 @@ get `http://`; non-local host:port gets `https://`; hostname-like input gets
 `["DuckDuckGo", "Google", "Bing", "Brave", "Startpage"]`, each with its
 URL template, and unknown values fall back to DuckDuckGo.
 
+## HTTPS-first navigation policy (P0.4, `url_util.rs`)
+
+`secure_navigation_target(url, shield_https, downgraded_hosts) ->
+SecureTarget { url, upgraded }` is the single shared policy:
+
+- It acts only on `http` URLs when `shield_https` is true; with the shield
+  off or for non-`http`/`https` schemes it returns the URL unchanged with
+  `upgraded = false`.
+- `is_local_host` excludes `localhost`, loopback and private IPv4
+  addresses, IPv6 loopback (`::1`, including bracketed input), and names
+  ending in `.local`/`.localhost` (trailing-dot and case normalized).
+- Hosts whose normalized key (`navigation_host_key`: trim dots/whitespace,
+  lowercase) is in the session-only `https_downgraded` set are left HTTP.
+- An upgrade changes the scheme to `https` and drops an explicit `:80`
+  port while preserving non-80 ports, path, query, and fragment.
+
+The policy is applied in both Fenovia-controlled entry paths:
+
+- `new_tab` for `Page::Web` URLs: CLI startup URLs, restored-session web
+  tabs, and reopened closed-tab web entries. The tab stores the one-shot
+  `HttpsFallback { original, upgraded, host_key }` when an upgrade occurs.
+- `navigate_active`: address bar, new-tab dials, bookmarks, history,
+  Home/OpenPage, and the download-URL extension check/start (which receives
+  the upgraded target for preliminary upgrade parity). `retry_active_error`
+  also applies the policy to the error's `retry_url`.
+
+Fallback and downgrade flow:
+
+1. The tab's `https_fallback` holds the original HTTP URL, upgraded HTTPS
+   URL, and normalized host key while the upgraded URL is loading.
+2. Error titles are detected at `LoadStatus::Complete` (Servo failures emit
+   Started/URL/title/HeadParsed/Complete; `Stopped` is not relied on).
+   `notify_page_title_changed` skips recording exact error titles, and
+   `notify_load_status_changed` calls `handle_servo_load_error` when
+   `webview.page_title()` matches `page_error::from_servo_error_title`
+   (`Error loading page` / `Certificate error`).
+3. If the failed URL matches the upgraded URL and the host is not already
+   downgraded: insert the host key into the session `https_downgraded` set,
+   rewrite the newest history entry if it points at the failed HTTPS URL to
+   the original HTTP URL with a host-placeholder title, clear the fallback
+   and error, set `fallback_in_progress = true`, set the tab URL/title to
+   the original HTTP URL, save session, and `webview.load(original_http)`.
+   Later navigations to that host go HTTP directly for the rest of the
+   session.
+4. If the fallback load also fails, `fallback_in_progress` produces
+   `PageError::https_fallback_failed(failed_url, failed_url)` and the native
+   error card; it does not retry again (bounded, no loop).
+5. Direct un-upgraded HTTPS (or non-upgrade) failures produce
+   `Load`/`Certificate` native errors without fallback.
+6. `notify_url_changed` ignores a stale initial `about:blank` callback when
+   a tab already has an HTTP(S) URL (racing address-bar navigation), so the
+   pending navigation is not overwritten and fallback metadata is not
+   cleared; it also clears fallback metadata when a committed URL is not the
+   upgraded URL.
+
+Downgrade is surfaced only through the existing address bar showing
+`http://...`; no new chrome, badge, or popup was added. The downgrade set
+is session-only and is not persisted in `state.json`.
+
+Engine-limited coverage matrix:
+
+| Navigation/resource | Upgraded? | Notes |
+|---|---|---|
+| Fenovia-controlled entry (CLI, restored/reopened tab, address bar, dials, bookmarks, history, Home/OpenPage) | Yes (non-local HTTP, shield on) | Shared policy; session downgrade respected |
+| Direct `https://` loads and local/private hosts | No | HTTPS left as-is; local hosts excluded |
+| One-shot HTTPS failure | Falls back once to HTTP | Exact Servo error title at `Complete`; host marked downgraded for session |
+| In-page JS navigation (`location`, links) | No | No safe Servo 0.9 delegate/policy hook; cancel+load risks navigation wedge, `request_navigation` lacks frame/method info, global `network_enforce_tls_enabled` breaks local exclusions and lacks fallback |
+| Iframe child HTTP navigation | No | After HTTPS top document, Servo does not request the HTTP child and reports mixed content |
+| POST/non-GET forms | No | Form bodies/API limits; measured HTTP POST remains HTTP |
+| Redirect hops and subresources | No | Servo reports the original URL on redirects and exposes no mutation/redirect hook |
+
+## Error pages and crash recovery (P0.5, `page_error.rs`)
+
+`PageError` is the shared model (`ErrorKind { Load, Certificate,
+HttpsFallbackFailed, Crash }`, `url`, `retry_url`, `detail`) with
+`load`, `certificate`, `https_fallback_failed`, and `crash` constructors.
+`from_servo_error_title` matches Servo's built-in error titles exactly
+(`Error loading page` → Load, `Certificate error` → Certificate). Load,
+Certificate, and HttpsFallbackFailed share heading `This page couldn't be
+loaded` and action `Retry`; Crash uses heading `Page crashed` and action
+`Reload`. Crash detail collapses ASCII control characters/newlines to
+spaces, trims, returns `None` if empty, and caps at 160 chars with `…`.
+
+State and rendering:
+
+- `Tab.error: Option<PageError>` is runtime-only. When set,
+  `sync_webview_focus` treats the tab as not active-web, hiding and
+  unfocusing its WebView; `notify_new_frame_ready` ignores its frames, and
+  `active_web_content()` returns false (mouse/keyboard/IME/wheel routing
+  falls to egui) while `active_error()` exposes the error to the draw pass.
+- The native error page is drawn in `content_rect` with the existing glass
+  design language: a centered `glass_surface` card with heading, fitted URL,
+  wrapped message, a violet Retry/Reload pill, and a Back pill. Back is
+  visually dimmed and disabled when `webview.can_go_back()` is false (click
+  is a no-op). No toolbar/chrome changes.
+- While an error is active, the draw branch skips `paint_webview` and the
+  liquid shader uses the full window rect instead of the top chrome band
+  (scissor only applies to actual WebView content). Find (`window.find`) and
+  page zoom commands are gated off the hidden WebView.
+- `Command::ErrorRetry` clears the error and fallback state, applies the
+  shared HTTPS-first policy to `retry_url`, loads the target (reapplying
+  zoom), records provenance, and saves the session. `Command::ErrorBack`
+  clears the error/fallback state and calls `go_back(1)` only when the
+  WebView can go back. Chrome Back/Reload/HardReload route to error
+  actions when an error is active; Forward is ignored in error state.
+
+Crash recovery:
+
+- `notify_crashed(webview, reason, ...)` logs the reason and sets
+  `PageError::crash(tab.url, tab.url, &reason)` on the tab, sets the title
+  to the error heading, clears fallback state, hides the WebView, saves the
+  session, updates the window title, and redraws. The WebView handle remains
+  valid and Reload/Retry clears the error and calls `webview.load` on the
+  tab URL; Servo replaces the pipeline and loads its `crash.html`, which the
+  native error page overrides.
+- Error/fallback handling skips recording error titles and ignores URL
+  updates while an error is active, avoiding history/title pollution.
+
+Synthetic error hook:
+
+- `FENOVIA_TEST_ERROR` is read once through `OnceLock` with the same
+  truthy parsing as the other env flags: unset, empty, `0`, `false`, `no`,
+  and `off` mean disabled; case-insensitive `crash` yields `Crash`, any
+  other truthy value yields `Load`. On the first Web `LoadStatus::Complete`,
+  if not already injected (`test_error_injected`), the tab gets the selected
+  `PageError` (load URL or crash with detail `simulated renderer crash`),
+  using the same `draw_error_page` UI path; the hook is consumed once so
+  Retry/Reload loads the real page. The synthetic crash sets the error UI
+  directly and does **not** invoke `notify_crashed` (no real pipeline panic
+  is forced); the real callback is integrated against the same model.
+
 ## Servo delegate
 
 `Delegate(*const AppState)` implements `servo::WebViewDelegate`; the raw
@@ -290,15 +467,17 @@ Callbacks on the WebView delegate:
 
 - `notify_new_frame_ready(webview)` — acceptance is filtered and coalesced:
   a frame is accepted only when the WebView belongs to the active tab,
-  `tab.page == Page::Web`, `tab.shown` is true, and the window is not
-  occluded or minimized (`suspended` false). Accepted frames set that
-  tab's `needs_paint = true` (coalescing multiple callbacks into one paint),
-  increment `frames_ready_active`, and request a redraw. All other
-  frame-ready callbacks increment `frames_ready_ignored` and do not set
-  paint state or request a redraw.
+  `tab.page == Page::Web`, `tab.error.is_none()`, `tab.shown` is true, and
+  the window is not occluded or minimized (`suspended` false). Accepted
+  frames set that tab's `needs_paint = true` (coalescing multiple callbacks
+  into one paint), increment `frames_ready_active`, and request a redraw.
+  All other frame-ready callbacks increment `frames_ready_ignored` and do
+  not set paint state or request a redraw.
 - `notify_page_title_changed(webview, title)` — for non-empty titles on a
-  `Page::Web` tab, stores the title, updates the matching history entry's
-  title, updates the window title, and redraws.
+  `Page::Web` tab with no active error, stores the title, updates the
+  matching history entry's title, updates the window title, and redraws.
+  Exact Servo error titles (`from_servo_error_title`) are skipped so they
+  do not pollute tab/history titles.
 - `load_web_resource(webview, load)` — when tracker blocking is on,
   evaluates the request against `AppState.filters` with source `"webview"`
   (document host taken from `request.referrer_url`); on a match increments
@@ -318,20 +497,36 @@ Callbacks on the WebView delegate:
   Embedder `WebView::load` bypasses this hook but is still caught by
   `load_web_resource`.
 - `notify_load_status_changed(webview, status)` — `Started` kicks the
-  loading sweep; `Complete` refreshes title/history when a Web tab's page
-  title is non-empty and differs from the stored title, updates the window
-  title, and saves the session; `Stopped`/`HeadParsed` do nothing here.
+  loading sweep. `Complete` is the P0.4/P0.5 detection point: after
+  checking the tab is a non-error Web tab, it may inject the one-shot
+  `FENOVIA_TEST_ERROR` state; then, if the current page title is an exact
+  Servo error title, it calls `handle_servo_load_error` (one-shot fallback
+  or native error page) and returns. On a normal load it clears fallback
+  metadata when the URL matches, refreshes title/history/window title/session
+  when a non-empty page title differs from the stored title, and otherwise
+  does nothing. `Stopped`/`HeadParsed` do nothing here (`Stopped` is not
+  used for failures because they emit Started/URL/title/HeadParsed/Complete).
   Focus is synchronized and a redraw requested.
 - `notify_url_changed(webview, url)` — resolves the WebView to a tab by ID
-  and ignores it if that tab is not currently `Page::Web` (prevents a
-  background/hidden WebView from polluting state). On change it updates
+  and ignores it if that tab is not currently `Page::Web`. While an error is
+  active it ignores URL updates (only redraws). A stale initial
+  `about:blank` callback is ignored when the tab already has an HTTP(S) URL
+  (racing an address-bar navigation), protecting pending navigation and
+  fallback metadata. Otherwise, if the committed URL does not match the
+  tracked upgraded URL, fallback metadata is cleared. On change it updates
   URL, title fallback (host) when host changed or title is empty, inserts
   history for `http`/`https` when the newest entry differs (exact URL),
   records provenance, kicks the sweep, updates title/location, saves if
   needed, and redraws.
-- `notify_crashed(webview, reason, ...)` — logs to stderr, sets the tab
-  title to `Page crashed`, updates the window title, and redraws. There is
-  no error page or recovery workflow yet.
+- `notify_crashed(webview, reason, ...)` — logs to stderr and sets a native
+  `PageError::crash(tab.url, tab.url, &reason)` on the tab (heading `Page
+  crashed`, `Reload` action, sanitized reason detail), clears fallback
+  state, hides the WebView via `sync_webview_focus`, saves the session,
+  updates the window title, and redraws. Reload/Retry clears the error and
+  reloads/loads the tab URL; the WebView handle stays valid and Servo
+  replaces the pipeline and loads `crash.html`, overridden by the native
+  error page. The synthetic `FENOVIA_TEST_ERROR=crash` path sets the same
+  error state directly without invoking this callback.
 
 `GlobalDelegate::load_web_resource(load)` routes requests that have no
 WebView target (beacons, CSP reports, service-worker-originated loads) to
@@ -410,21 +605,24 @@ or request id, and no request modification is forwarded to the network.
 
 Mouse:
 
-- `CursorMoved` always goes to egui for hover; if the active page is Web
-  and the pointer is not over chrome/popups (`toolbar_height` and popup
-  rects are checked), it is converted to a device point offset by
-  `toolbar_height * scale` and sent to Servo as `MouseMove`; leaving the
-  page sends `MouseLeftViewport`.
-- Pressing inside the page clears chrome focus flags, surrenders egui focus
-  for location/search/find, and sends `MouseButton Down` to the active
-  WebView, remembering `(WebViewId, button)`; release sends `Up` to the
-  same WebView using the release-time cursor point even if the cursor
-  moved. Pressing outside the page clears the tracking and routes through
+- `CursorMoved` always goes to egui for hover; if `active_web_content()`
+  is true (active `Page::Web` with no active error) and the pointer is not
+  over chrome/popups (`toolbar_height` and popup rects are checked), it is
+  converted to a device point offset by `toolbar_height * scale` and sent
+  to Servo as `MouseMove`; leaving the page sends `MouseLeftViewport`.
+  On an active error page the WebView is hidden and egui receives mouse
+  input for the error-card buttons.
+- Pressing inside the page (`active_web_content()`) clears chrome focus
+  flags, surrenders egui focus for location/search/find, and sends
+  `MouseButton Down` to the active WebView, remembering
+  `(WebViewId, button)`; release sends `Up` to the same WebView using the
+  release-time cursor point even if the cursor moved. Pressing outside the
+  page (or on internal/error pages) clears the tracking and routes through
   egui.
-- Wheel over chrome (or on internal pages) goes to egui / internal page
-  scrolling; wheel over a web page is converted to Servo `Wheel` with
-  line deltas scaled by 76 px or pixel deltas. There is no touch/pinch
-  gesture handling.
+- Wheel over chrome (or on internal/error pages) goes to egui / internal
+  page scrolling; wheel over a web page (`active_web_content()`) is
+  converted to Servo `Wheel` with line deltas scaled by 76 px or pixel
+  deltas. There is no touch/pinch gesture handling.
 - Focus loss clears `pressed_web` and `ime_composing` and resyncs WebView
   focus.
 
@@ -441,9 +639,12 @@ Keyboard:
   web page; otherwise `handle_shortcut(Escape)` closes menu/shield/find,
   clears location focus/dirty, surrenders egui focus for
   `findinput`/`location`/`bigsearch`, resyncs focus, and redraws.
-- If egui owns the event (internal page, `egui_wants_keyboard`, or popup),
-  the event goes to egui; otherwise it is converted by `keyutils` into a
-  Servo `KeyboardEvent` and sent to the active WebView.
+- If egui owns the event (internal page, active error page,
+  `egui_wants_keyboard`, or popup), the event goes to egui; otherwise it is
+  converted by `keyutils` into a Servo `KeyboardEvent` and sent to the
+  active WebView (`active_web_content()` gates forwarding). Back, Reload,
+  and HardReload shortcuts/commands route to error actions when an error is
+  active; Forward is ignored in error state.
 - `Shortcut::HardReload` currently executes the same `webview.reload()` path
   as Reload because Servo 0.9's crate API used here exposes no cache-bypass
   option.
@@ -452,8 +653,9 @@ Find:
 
 - The find bar is an egui popup (`find_text`). Typing or Enter emits
   `Command::Find(text)`, which evaluates `window.find(<json text>)` on the
-  active WebView. F3 / Shift+F3 call `find_in_page(backwards)`, which checks
-  the active tab is Web and evaluates
+  active WebView when `active_web_content()` is true. F3 / Shift+F3 call
+  `find_in_page(backwards)`, which checks the active tab is a live Web page
+  (not internal and not an error state) and evaluates
   `window.find(<json>, false, <backwards>, true)`. Web find uses
   `window.find` without extracting a match count.
 - On internal pages the popup computes a case-insensitive substring count
@@ -462,12 +664,13 @@ Find:
 
 IME:
 
-- On web pages with no egui keyboard ownership/popups, winit `Ime::Preedit`
-  maps to Servo `Composition` with `Start`/`Update`/`End` state tracking;
-  `Commit` maps to `ImeEvent::Commit`; `Disabled` maps to
-  `ImeEvent::Dismissed`; `Enabled` is ignored. This is the minimal mapping
-  exposed by the Servo API and does not position candidate windows or
-  handle dead-key nuances.
+- On web pages with no egui keyboard ownership/popups and no active error
+  (`active_web_content()`), winit `Ime::Preedit` maps to Servo `Composition`
+  with `Start`/`Update`/`End` state tracking; `Commit` maps to
+  `ImeEvent::Commit`; `Disabled` maps to `ImeEvent::Dismissed`; `Enabled`
+  is ignored. On error/internal pages egui owns IME. This is the minimal
+  mapping exposed by the Servo API and does not position candidate windows
+  or handle dead-key nuances.
 
 ## Repaint scheduler and liquid animation
 
@@ -715,18 +918,42 @@ a 0.8 s gradient underline started on navigation/load start. The design's
     by XHR/Set-Cookie after the document script ran are not blocked; the
     jar is in-memory for this app and cross-process jar persistence was not
     observed.
-  - **HTTPS upgrade** runs only in `navigate_active` for non-local HTTP URLs
-    and skips localhost/loopback/private IPv4/`::1`/`.local`/`.localhost`;
-    no upgrade applies to CLI startup URLs, in-page navigations, redirects,
-    or restored HTTP tabs, and there is no fallback.
+  - **HTTPS upgrade / fallback (P0.4)** uses the shared
+    `secure_navigation_target` policy (`url_util.rs`) in `new_tab` (CLI
+    startup web URLs, restored-session web tabs, reopened closed tabs) and
+    `navigate_active` (address bar, dials, bookmarks, history, Home/
+    OpenPage, preliminary download-URL upgrade), honoring `shield_https`
+    and the session-only downgraded-host set. Localhost/loopback/private
+    IPv4/`::1`/`.local`/`.localhost` are excluded; upgrades drop explicit
+    `:80` and preserve non-80 ports/path/query/fragment. A failed upgraded
+    HTTPS load triggers a one-shot HTTP fallback on exact Servo error titles
+    at `LoadStatus::Complete`, records the host as downgraded for the
+    session, rewrites the newest history entry, and shows the downgrade
+    only through the address bar (`http://...`). A fallback failure shows
+    the native `HttpsFallbackFailed` error card (no loop). Limits:
+    in-page JS navigations, iframe HTTP child navigations (mixed-content
+    blocked), POST/non-GET forms, and redirect hops/subresources are not
+    upgraded with Servo 0.9 embedder hooks; error detection is the exact
+    title heuristic; no address-bar suggestions (P1.3).
+  - **Error pages and crash recovery (P0.5)** renders a native glass card
+    in the content rect for Load/Certificate/HttpsFallbackFailed/Crash,
+    hides/unfocuses the WebView, routes input to egui via
+    `active_web_content()`, and offers Retry/Reload plus Back (disabled
+    when `can_go_back` is false). `notify_crashed` sets a native crash
+    state whose Reload/Retry loads the tab URL; the WebView handle remains
+    valid and Servo replaces the pipeline/`crash.html`, overridden by the
+    native page. The synthetic `FENOVIA_TEST_ERROR` hook (truthy parse;
+    `crash` or load) injects once at first Web `Complete` and does not
+    invoke `notify_crashed` or force a real pipeline panic.
 - **Isolation**: Fenovia is one native process; Servo runs in-process.
   There is no OS sandbox, per-site permission prompt model, private mode,
   extension system, or multi-instance protection. `file://` and local HTTP
   are allowed by the address filter depending on user input.
 - **Process liveness**: delegate callbacks use a raw pointer to `AppState`
   that is valid only during the event loop; tab WebViews are dropped before
-  `AppState` on shutdown. Crashes set a tab title and are otherwise not
-  recovered.
+  `AppState` on shutdown. Renderer crashes produce the native error page
+  with reload recovery instead of only a title; the synthetic crash hook
+  does not exercise `notify_crashed` (real panic path not forced).
 
 ## Known limitations
 
@@ -766,6 +993,19 @@ The full prioritized roadmap with proposed designs and file lists is in
   HttpOnly cookies persist, XHR/Set-Cookie cookies after the script runs
   are not cleared, and existing documents need reload. Cancelling classic
   scripts can print Servo engine/console errors.
+- HTTPS-first/error pages (P0.4/P0.5): Fenovia-controlled navigations
+  (CLI/restored/reopened, address bar, dials, bookmarks, history, Home/
+  OpenPage) are upgraded and get one-shot HTTP fallback + per-host session
+  downgrade, but in-page JS navigations, iframe HTTP children
+  (mixed-content blocked), POST/non-GET forms, and redirect/subresource
+  hops are not upgraded. Error/fallback detection relies on exact Servo
+  built-in error titles (`Error loading page`, `Certificate error`) at
+  `LoadStatus::Complete`; `Stopped` is not used. The crash hook
+  (`FENOVIA_TEST_ERROR=crash`) sets the error UI without invoking
+  `notify_crashed` or forcing a real renderer panic. Downgrade is shown
+  only by the address bar displaying `http://...` (no badge/chrome), the
+  downgrade set is session-only, and no address-bar suggestions/autocomplete
+  exists (P1.3).
 - Input/accessibility: IME is minimal, accessibility relies on egui's
   defaults, there is no native context/copy/paste menu or drag-and-drop,
   and wheel/touch gesture support is limited (no pinch zoom).
@@ -776,8 +1016,10 @@ The full prioritized roadmap with proposed designs and file lists is in
   is no address-bar suggestion/autocomplete, favicons are letter avatars, no
   reader mode, print, private mode, per-site permissions, extensions, or
   single-instance lock; state saves are synchronous and whole-file.
-- Shell: no error/recovery page beyond a crashed title; no tab overflow UI
-  (tabs shrink to fit); no multi-window/tab drag-out.
+- Shell: native error page/crash recovery is implemented (P0.5) with
+  Retry/Reload/Back, but there is no crash report/stack UI and error
+  state is not persisted; no tab overflow UI (tabs shrink to fit); no
+  multi-window/tab drag-out.
 
 ## Testing
 
@@ -787,24 +1029,93 @@ Unit tests are colocated in the modules and run with:
 cd shell && cargo test --offline
 ```
 
-Current suite: 58 tests — 17 filters (parser comments/hosts-file
+Current suite: **69 tests** — 17 filters (parser comments/hosts-file
 conversion, domain anchors/spoof rejection, separators/wildcards/anchors/
 case, resource-type options, party options and edge cases, domain options,
 malformed/unknown option skipping, cosmetic/regex skipping, exceptions,
 raw rule return, stats split, user-file missing/valid/skipped loading,
 bundled list cleanliness/uniqueness/90 count, bundled fixture targets and
-old tracker hosts), 8 storage (roundtrip, missing/corrupt/empty, overwrite
-cleanup, parent dirs, path resolution), 12 url_util (normalization, local
-hosts, dangerous schemes, search engines, host stripping, percent decoding,
-download detection, filename sanitization, Windows reserved names, unique
-paths; the old tracker-host test moved to filters), 10 downloads
-(validation, recovery/cap, cancel/remove, change detection, trimming,
-unique part files, cancel flag behavior, recovery of removed/cancelled
-finals, filename/path helpers), 11 shortcuts (Alt, Ctrl, bookmarks/settings,
-zoom, tab navigation, function keys, Escape, modifier conflicts, macOS
-Command mapping, repeatability). There are no integration, performance, or
-CI tests in this release; CI and a repeatable performance baseline remain
-P0 items in [UPGRADES.md](UPGRADES.md).
+old tracker hosts), 18 url_util (normalization, local hosts, dangerous
+schemes, search engines, host stripping, percent decoding, download
+detection, filename sanitization, Windows reserved names, unique paths;
+plus 6 new HTTPS-first policy tests: remote HTTP upgrade for non-80 ports
+and path/query/fragment preservation, non-http schemes unchanged, shield
+off unchanged, local-host exclusions, downgraded-host respect, and
+`navigation_host_key` trimming/lowercasing), 5 page_error (exact Servo
+error-title mapping and rejection of near misses, constructor kind/URL
+preservation, headings/messages/action labels, crash-detail sanitization
+and 160-char cap/ellipsis, distinct display/retry URLs), 8 storage
+(roundtrip, missing/corrupt/empty, overwrite cleanup, parent dirs, path
+resolution), 10 downloads (validation, recovery/cap, cancel/remove, change
+detection, trimming, unique part files, cancel flag behavior, recovery of
+removed/cancelled finals, filename/path helpers), 11 shortcuts (Alt, Ctrl,
+bookmarks/settings, zoom, tab navigation, function keys, Escape, modifier
+conflicts, macOS Command mapping, repeatability). There are no integration,
+performance, or CI tests in this release; CI and a repeatable performance
+baseline remain P0 items in [UPGRADES.md](UPGRADES.md).
+
+1.3.0 (P0.4/P0.5) verification (manual fixed local proxy/CONNECT+CA fixture
+in `/tmp/fenovia-p04`, fixed pages, no external network):
+
+- `cargo check --offline --locked --all-targets`: 0 warnings;
+  `cargo test --offline --locked`: **69 passed** (filters 17, url_util 18,
+  page_error 5, downloads 10, shortcuts 11, storage 8); `cargo build
+  --release --offline --locked`: clean; HEAD still `56f464d`.
+- App-controlled HTTPS coverage: baseline **0/2** (CLI
+  `http://page.test/secure.html` HTTP:80 `tls=false`; restored session
+  HTTP:80 `tls=false`) → after **2/2 HTTPS:443 `tls=true`**, session state
+  `https://...`; address bar was 1/1 HTTPS in both.
+- Local exclusions: CLI `http://127.0.0.1:8765/light.html` and address bar
+  `http://localhost:8765/light.html` stayed HTTP direct in both (no proxy/
+  upgrade; titles `Light`); unit tests cover localhost/loopback/private
+  IPv4/`::1`/`.local`/`.localhost`, port 80 vs 8080, and downgraded hosts.
+- Fallback: baseline `http://tlsfail.test/fallback.html` upgraded, failed
+  (2× CONNECT :443 `tls=true`), had no HTTP fallback/no `/fallback.html`
+  GET/title `Error loading page — Fenovia`. After: 2× CONNECT :443
+  `tls=true` (Servo retry) then 1× CONNECT :80 `tls=false` + HTTP GET
+  `/fallback.html`, title `Fallback Page — Fenovia`, address bar/state
+  `http://tlsfail.test/fallback.html`, no loop. Same-session
+  `http://tlsfail.test/second.html` went HTTP GET directly with `tlsfail:443`
+  CONNECT count 2→2 (**delta 0**), title `Second Page — Fenovia`. Fresh CLI
+  and session-restore fallback also passed same 2× :443 + 1× :80 + HTTP GET.
+- Both-fail: `http://bad.test/fail.html` after: 2× CONNECT :443 + 2×
+  CONNECT :80 (bounded, no loop), native card message `The secure
+  connection failed and the HTTP fallback also failed.` Baseline
+  `http://bad.test` did 2× :80 only with a raw error.
+- Native error pages: baseline `https://bad.test/fail.html` showed Servo
+  plain-text `Error loading page — Fenovia`; after native glass card/window
+  title `This page couldn't be loaded — Fenovia`, heading/URL/message/
+  buttons. Direct HTTPS error card message `The page could not be loaded.
+  Check the address and your connection.`, Retry + disabled Back. Baseline
+  had no actions.
+- Error actions (xdotool coords ~Retry(387,532), Back(472,532),
+  Reload(398,532)): disabled Back on direct HTTPS error was a no-op
+  (CONNECT stayed 2); Retry kept the error and CONNECT :443 went 2→4 (+2).
+  History case: load `https://page.test/secure.html`, hit the bad.test
+  error, click Back → `Secure Page — Fenovia` within 0.5 s, no extra
+  page.test fetch, bad.test count stayed 2. Screenshots
+  `after-error-https`/`after-error-fallback`/`after-error-back`/
+  `synthetic-load`/`synthetic-crash` etc. identify as 1280×800.
+- Synthetic hook: `FENOVIA_TEST_ERROR=load` on local light page → native
+  load card; Retry → real `Light — Fenovia` (2nd GET).
+  `FENOVIA_TEST_ERROR=crash` → native crash card heading `Page crashed`,
+  URL, message `The page crashed while rendering. simulated renderer
+  crash`, Reload + disabled Back; Reload → real `Light — Fenovia` (2nd
+  GET). Hook consumed once; real `notify_crashed` not invoked.
+- Engine-limited gaps: in-page JS navigation after initial HTTPS document
+  stayed HTTP:80 `tls=false` (`Secure Page`); iframe child
+  `http://page.test/frame-child.html` was not requested and showed
+  `Blocked as mixed content` (baseline loaded it HTTP); POST form action
+  `http://page.test/post-target.html` still went HTTP:80 `tls=false` with
+  body `field=post-value` (`Post Target`; baseline HTTP GET+POST); redirect
+  hops/subresources cannot be upgraded with real embedder hooks (Servo
+  reports the original URL on redirects; no mutation/redirect hook).
+- Smoke/design (fresh config, 1280×800, Xvfb/llvmpipe, `FENOVIA_STILL=1`):
+  logs 0 bytes each; Settings AE=0 exact (`34c26fde…8aefc`), Web AE=0
+  exact (`75fb9640…02e02`), NewTab differs only in the clock/date rect
+  (1142 px, bbox x546–733 y455–467). Interaction script passed both
+  scenarios rc=0 (Google, restore_tabs false, History/session,
+  Light↔Settings, log 0).
 
 1.2.0 (P0.3) verification (manual fixed local proxy/CONNECT+CA fixture, no
 external network; 4-rule user list including a beacon rule; baseline

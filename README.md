@@ -13,13 +13,18 @@ Phantom's liquid-glass interface.
 The name: *fenestra* (window) + *via* (way). Verdvia is the system.
 Fenovia is its window.
 
-Release **1.2.0** (2026-12-24), adding P0.3: a request filter engine with
-a curated 90-domain offline list and an optional user list file, broader
-network/navigation/global request coverage with explicit cancellation,
-opt-in shield diagnostics, and hardened cookie shielding with cookie-jar
-clearing on enable. There are no UI or design changes; the 1.1.1
-background throttling/lower liquid cost work and P0.1/P0.2 behavior are
-unchanged. See [CHANGELOG.md](CHANGELOG.md) for what changed and
+Release **1.3.0** (2026-12-24), adding P0.4 and P0.5: HTTPS-first
+navigations for all Fenovia-controlled entry points (CLI startup, restored
+session, reopened tabs, address bar/dials/bookmarks/history/Home) with a
+bounded one-shot HTTPS→HTTP fallback, a session-only per-host downgrade,
+and a native in-content error page with Retry/Reload and Back plus crash
+recovery. It also adds a synthetic error hook (`FENOVIA_TEST_ERROR`) for
+testing those states. P0.1/P0.2 background throttling/liquid work and P0.3
+request filters/cookie hardening are unchanged. There are no chrome or
+internal-page design changes and the 1.1.0 layout screenshot filenames are
+retained. Scope note: in the roadmap order the next P0 items after P0.3
+were P0.4/P0.5; address-bar suggestions is P1.3 and is **not** part of this
+release. See [CHANGELOG.md](CHANGELOG.md) for what changed and
 [docs/UPGRADES.md](docs/UPGRADES.md) for the honest, prioritized roadmap.
 The Resident panel and dial UI from 1.0.0 were removed in 1.0.1; this
 repository ships the browser shell and the persisted records intended for
@@ -27,8 +32,8 @@ later Verdvia integration.
 
 ![Fenovia new tab, native](docs/native-newtab.png)
 
-![Fenovia new tab, headless Xvfb capture (1.1.0 layout; UI unchanged in 1.2.0)](docs/native-1.1.0-newtab.png)
-![Fenovia settings, headless Xvfb capture (1.1.0 layout; UI unchanged in 1.2.0)](docs/native-1.1.0-settings.png)
+![Fenovia new tab, headless Xvfb capture (1.1.0 layout; UI unchanged in 1.3.0)](docs/native-1.1.0-newtab.png)
+![Fenovia settings, headless Xvfb capture (1.1.0 layout; UI unchanged in 1.3.0)](docs/native-1.1.0-settings.png)
 
 ## Engine
 
@@ -63,10 +68,33 @@ MPL-2.0; Fenovia's own code is MIT. See [NOTICE.md](NOTICE.md) and
   workers) and script/iframe navigations, cancelling matched requests;
   cookie shielding expires readable cookies and shadows
   `document.cookie` with jar clearing when enabled; non-local HTTP is
-  upgraded to HTTPS on in-window navigation. The shield popup footer shows
-  the session's blocked callback count only when it is greater than zero,
-  and `FENOVIA_SHIELD_LOG=1` logs block details. Syntax, coverage, and
+  upgraded to HTTPS by the shared HTTPS-first policy on all
+  Fenovia-controlled navigations (CLI startup, restored/reopened tabs,
+  address bar, dials, bookmarks, history, Home) with a one-shot HTTPS→HTTP
+  fallback and session-only per-host downgrade. The shield popup footer
+  shows the session's blocked callback count only when it is greater than
+  zero, and `FENOVIA_SHIELD_LOG=1` logs block details. Syntax, coverage, and
   engine limits below.
+- **HTTPS-first navigation and fallback (P0.4)**: `url_util.rs` exposes a
+  shared `secure_navigation_target` policy (localhost/loopback/private
+  IPv4/`::1`/`.local`/`.localhost` excluded; explicit `:80` dropped;
+  non-80 ports/path/query/fragment preserved). Failed upgraded HTTPS loads
+  detected by exact Servo error titles (`Error loading page`,
+  `Certificate error`) at `LoadStatus::Complete` get one bounded HTTP
+  fallback and mark the host downgraded for the session; a second failure
+  shows the native fallback-failed card. Downgrade is surfaced by the
+  address bar showing `http://...` (no new chrome/badge). Remaining engine
+  limits: in-page JS navigations, iframe HTTP children (mixed-content
+  blocked), POST forms, and redirects/subresources are not upgraded.
+- **Native error pages and crash recovery (P0.5)**: load/certificate/
+  fallback-failed/crash failures draw an in-content glass card with the
+  URL, message, Retry/Reload pill, and Back pill (disabled when unavailable)
+  using the existing design language; no toolbar changes. The WebView is
+  hidden/unfocused and egui owns input while the error is shown. Renderer
+  crashes become a native `Page crashed` state that Reload/Retry recovers
+  by reloading the tab URL. `FENOVIA_TEST_ERROR=load|crash` injects a
+  one-shot synthetic state for testing (does not force a real pipeline
+  panic or invoke `notify_crashed`).
 - **Downloads**: background-threaded downloads to `~/Downloads` with
   progress bytes, cancel/remove, interrupted-record recovery, atomic
   `.part` rename, timeouts, a browser-like user agent, filename
@@ -116,9 +144,15 @@ Fenovia does not claim these; they are tracked in
   have no first-party attribution, and cancellation can emit script
   console/engine errors. There is no request body/initiator/request id or
   request modification.
-- HTTPS upgrade is applied only in the in-window navigation path for
-  non-local hosts; it is not applied to CLI startup URLs, in-page links,
-  redirects, or restored HTTP tabs, and there is no HTTPS→HTTP fallback.
+- HTTPS-first upgrade covers Fenovia-controlled navigations (CLI startup
+  web URLs, restored/reopened tabs, address bar, dials, bookmarks, history,
+  Home/OpenPage, and preliminary download-URL checks) with local/private
+  exclusions and one-shot fallback; **not** in-page JS navigations, iframe
+  HTTP children (blocked as mixed content), POST/non-GET forms, or
+  redirect/subresource hops. Error/fallback detection uses exact Servo
+  built-in error titles at `LoadStatus::Complete`; downgrade is shown only
+  by the address bar and resets on restart. There is no address-bar
+  suggestion/autocomplete (P1.3).
 - Downloads do not share the browser's cookies/session/auth, do not handle
   `Content-Disposition`, and are not initiated from page content by Servo.
 - No address-bar suggestions/autocomplete, native context or copy/paste
@@ -126,7 +160,9 @@ Fenovia does not claim these; they are tracked in
   per-site permissions, private mode, extension support, print, or
   single-instance lock.
 - Find on internal pages is a cosmetic count only; web find reports no hit
-  count. No crash recovery/error page beyond a "Page crashed" title.
+  count. Crash recovery/error page UI is implemented (P0.5), but there is
+  no crash report/stack UI and error state is not persisted; the synthetic
+  crash hook does not exercise the real `notify_crashed` panic path.
 - IME mapping is minimal; accessibility is limited to egui's built-in
   behavior; wheel/touch gestures are limited.
 - SPA/hash-route history uses exact-URL dedupe and title events only.
@@ -200,9 +236,10 @@ fenovia [-h|--help] [-V|--version] [--new-tab] [URL ...]
   brackets. Dangerous schemes (`javascript:`,
   `data:`, `mailto:`, `blob:`, `ftp:`, `sms:`, `tel:`, `ws:`, `wss:`,
   `view-source:`, browser-extension schemes, etc.) are never navigated; they
-  become searches. A URL whose path
-  ends in a known download extension (`.zip`, `.pdf`, `.tar.gz`, `.iso`,
-  `.mp4`, etc.) starts a download and opens the Downloads page.
+  become searches. Fenovia-controlled HTTP(S) navigations then pass the
+  shared HTTPS-first policy described under the shield below. A URL whose
+  path ends in a known download extension (`.zip`, `.pdf`, `.tar.gz`,
+  `.iso`, `.mp4`, etc.) starts a download and opens the Downloads page.
 - `FENOVIA_STILL=1` freezes the liquid shader and stops the continuous
   ~60 Hz repaint loop for screenshots; values `0`, `false`, `no`, `off`,
   and empty are treated as false. Pending egui/one-shot repaints (including
@@ -216,6 +253,13 @@ fenovia [-h|--help] [-V|--version] [--new-tab] [URL ...]
   type=<Debug type> rule=<raw rule>` line per matching interception
   callback; truthy parsing matches `FENOVIA_STILL`, and it is silent when
   unset.
+- `FENOVIA_TEST_ERROR` enables a one-shot synthetic error state for
+  testing: unset, empty, `0`, `false`, `no`, and `off` disable it;
+  case-insensitive `crash` shows the native `Page crashed` card, other
+  truthy values show the native load error card. It injects on the first
+  Web `LoadStatus::Complete` and is consumed once so Retry/Reload loads the
+  real page. It sets the error UI directly and does not invoke
+  `notify_crashed` or force a renderer panic.
 
 ## Keyboard shortcuts
 
@@ -323,15 +367,45 @@ page cookies, and Upgrade to HTTPS; all toggles persist.
   HttpOnly cookies persist and cookies set by XHR/Set-Cookie after the
   document script ran are not cleared. The jar is in-memory for this app;
   cross-process jar persistence was not observed.
-- **Upgrade to HTTPS** rewrites `http` to `https` for non-local hosts in the
-  in-window navigation path (`navigate_active`), skipping localhost,
-  loopback/private IPv4, `::1`, `.local`, and `.localhost`. It is not a
-  general navigation policy: CLI startup URLs, in-page links, redirects, and
-  restored HTTP tabs are not upgraded, and there is no fallback if HTTPS is
-  unavailable.
+- **Upgrade to HTTPS** uses the shared policy in `url_util.rs`:
+  `SecureTarget { url, upgraded }`, `navigation_host_key`, and
+  `secure_navigation_target(url, shield_https, downgraded_hosts)`. It is
+  applied in `new_tab` (CLI startup web URLs, restored-session web tabs,
+  reopened closed tabs) and `navigate_active` (address bar, new-tab dials,
+  bookmarks, history, Home/OpenPage, preliminary download-URL check/start),
+  plus retry of error pages. It upgrades only `http` when the shield is
+  on, skipping localhost/loopback/private IPv4/`::1`/`.local`/`.localhost`
+  and session-downgraded host keys; upgrades drop explicit `:80` and
+  preserve non-80 ports/path/query/fragment; non-http/https and shield-off
+  URLs are unchanged. On an upgraded HTTPS failure detected by exact Servo
+  error titles (`Error loading page`, `Certificate error`) at
+  `LoadStatus::Complete`, Fenovia records the normalized host in the
+  session-only downgrade set, rewrites the newest history entry from the
+  failed HTTPS URL to the original HTTP URL, loads the HTTP URL once, and
+  uses HTTP directly for that host afterward; if that also fails it shows
+  the native `The secure connection failed and the HTTP fallback also
+  failed.` card without looping. The downgrade is surfaced only by the
+  address bar showing `http://...`. Remaining limits: in-page JS
+  navigations, iframe HTTP children (Servo shows `Blocked as mixed
+  content`), POST/non-GET forms, and redirect/subresource hops are not
+  upgraded; downgrade state resets on restart.
+- **Error pages / crash recovery**: `page_error.rs` models
+  `ErrorKind { Load, Certificate, HttpsFallbackFailed, Crash }` and
+  `PageError { url, retry_url, kind, detail }`; failures detected at
+  `LoadStatus::Complete` (or `notify_crashed`) show a native in-content
+  card with heading, URL, message, violet Retry/Reload pill, and Back pill
+  disabled when `can_go_back()` is false. The WebView is hidden/unfocused
+  while an error is shown (`active_web_content()` gates mouse/keyboard/
+  IME/wheel/find/zoom), the liquid shader uses the full window on the
+  error page, and Retry clears the error/fallback state, reapplies the
+  shared policy to `retry_url`, and loads it. Crash detail is sanitized
+  (control chars/newlines collapsed, 160-char cap with `…`). The
+  `FENOVIA_TEST_ERROR` hook tests the UI path without forcing a real
+  panic.
 - Not implemented: private mode, per-site permissions, OS sandboxing,
-  extension support, reader mode, print, native context/copy menus, and
-  drag-and-drop. See [docs/UPGRADES.md](docs/UPGRADES.md).
+  extension support, reader mode, print, native context/copy menus,
+  address-bar suggestions (P1.3), and drag-and-drop. See
+  [docs/UPGRADES.md](docs/UPGRADES.md).
 
 ## Persistence
 
@@ -366,17 +440,18 @@ page cookies, and Upgrade to HTTPS; all toggles persist.
 
 | Path | Purpose |
 |---|---|
-| `shell/src/main.rs` | Window/event loop, app state, commands, Servo delegates (WebView + global), filter/cookie-shield integration, background WebView visibility/focus throttling, frame-ready filtering, `FENOVIA_STATS`/`FENOVIA_SHIELD_LOG`, chrome and internal-page drawing, input/focus/IME routing, CLI |
+| `shell/src/main.rs` | Window/event loop, app state, commands, Servo delegates (WebView + global), filter/cookie-shield integration, shared HTTPS-first policy application + one-shot fallback + session downgrade set, native error page/crash recovery, background WebView visibility/focus throttling, frame-ready filtering, `FENOVIA_STATS`/`FENOVIA_SHIELD_LOG`/`FENOVIA_TEST_ERROR`, chrome and internal-page/error-page drawing, input/focus/IME routing, CLI |
 | `shell/src/liquid.rs` | GLSL liquid background ported from the design via glow `PaintCallback`, with visible-rect scissor clipping |
 | `shell/src/theme.rs` | Dark/light tokens, Outfit loading, painting helpers, logo/favicon/chrome primitives |
 | `shell/src/icons.rs` | Chrome icons traced from `ui/index.html` SVG paths |
 | `shell/src/keyutils.rs` | winit→keyboard-types conversion, adapted from Servoshell (MPL-2.0) |
 | `shell/src/storage.rs` | Config/downloads paths, atomic JSON persistence, corrupt backup |
-| `shell/src/url_util.rs` | Address normalization, five search engines, download-URL detection, filename sanitization/percent-decoding |
+| `shell/src/url_util.rs` | Address normalization, five search engines, download-URL detection, filename sanitization/percent-decoding, local-host detection, shared HTTPS-first `SecureTarget`/`secure_navigation_target` policy |
+| `shell/src/page_error.rs` | `ErrorKind`/`PageError` model, exact Servo error-title mapping, headings/messages/actions, crash-detail sanitization |
 | `shell/src/filters.rs` | Request filter engine: 90-domain bundled list, ABP/uBO subset parser/matcher, options/exceptions, user `filters.txt` loader, stats |
 | `shell/src/downloads.rs` | Threaded download manager, cancellation, progress, unique `.part` files, record recovery |
 | `shell/src/shortcuts.rs` | Pure keyboard shortcut mapping and repeatability |
-| `shell/Cargo.toml` | Crate metadata, version 1.2.0, dependencies (`content-security-policy = "0.9"` for filter destination mapping) |
+| `shell/Cargo.toml` | Crate metadata, version 1.3.0, dependencies (`content-security-policy = "0.9"` for filter destination mapping) |
 | `flake.nix` | Nix package and dev shell for Verdvia/NixOS |
 | `packaging/` | Desktop entry, icon, `install.sh` |
 | `scripts/fetch-servo.sh` | Legacy pinned Servo binary fetch from the pre-native shell |
@@ -392,8 +467,62 @@ page cookies, and Upgrade to HTTPS; all toggles persist.
 cd shell && cargo test --offline
 ```
 
-There are 58 unit tests: 17 in `filters.rs`, 12 in `url_util.rs`, 11 in
-`shortcuts.rs`, 10 in `downloads.rs`, and 8 in `storage.rs`.
+There are **69** unit tests: 17 in `filters.rs`, 18 in `url_util.rs`,
+5 in `page_error.rs`, 10 in `downloads.rs`, 11 in `shortcuts.rs`, and 8
+in `storage.rs`.
+
+### 1.3.0 HTTPS-first/error-page verification
+
+Fixed local proxy/CONNECT+CA fixture in `/tmp/fenovia-p04` (fixed pages, no
+external network):
+
+- App-controlled HTTPS coverage: baseline **0/2** (CLI
+  `http://page.test/secure.html` HTTP:80 `tls=false`; restored session
+  HTTP:80 `tls=false`) → after **2/2 HTTPS:443 `tls=true`** with session
+  state `https://...`. Address bar was already 1/1 HTTPS both.
+- Local exclusions: CLI `http://127.0.0.1:8765/light.html` and address bar
+  `http://localhost:8765/light.html` stayed HTTP direct in both (no
+  proxy/upgrade; titles `Light`).
+- Fallback: baseline `http://tlsfail.test/fallback.html` upgraded, failed
+  (2× CONNECT :443), had no HTTP fallback/no `/fallback.html` GET, title
+  `Error loading page — Fenovia`. After: 2× CONNECT :443 then 1× CONNECT
+  :80 + HTTP GET `/fallback.html`, title `Fallback Page — Fenovia`,
+  address bar/state `http://tlsfail.test/fallback.html`, no loop. Same-
+  session `http://tlsfail.test/second.html` went HTTP GET directly with
+  `tlsfail:443` CONNECT count 2→2 (**delta 0**), title `Second Page —
+  Fenovia`. Fresh CLI and session-restore fallback passed the same
+  2× :443 + 1× :80 + HTTP GET.
+- Both-fail: `http://bad.test/fail.html` did 2× CONNECT :443 + 2× CONNECT
+  :80 (bounded, no loop) and showed native message `The secure connection
+  failed and the HTTP fallback also failed.`; baseline did 2× :80 only.
+- Native error pages: baseline `https://bad.test/fail.html` showed Servo
+  plain-text `Error loading page — Fenovia`; after showed the native glass
+  card/window title `This page couldn't be loaded — Fenovia`, URL,
+  message, and actions (`The page could not be loaded. Check the address
+  and your connection.`, Retry + disabled Back). Disabled Back was a
+  no-op (CONNECT stayed 2); Retry kept the error and CONNECT :443 went
+  2→4 (+2). History case: load `https://page.test/secure.html`, hit the
+  bad.test error, click Back → `Secure Page — Fenovia` within 0.5 s, no
+  extra page.test fetch, bad.test count stayed 2. Saved screenshots
+  `after-error-https`, `after-error-fallback`, `after-error-back`,
+  `synthetic-load`, and `synthetic-crash` identify as 1280×800.
+- Synthetic hook: `FENOVIA_TEST_ERROR=load` → native load card, Retry →
+  real `Light — Fenovia` (2nd server GET); `FENOVIA_TEST_ERROR=crash` →
+  `Page crashed` card with message `The page crashed while rendering.
+  simulated renderer crash`, Reload + disabled Back, Reload → real `Light —
+  Fenovia` (2nd GET). Consumed once; real `notify_crashed` was not invoked.
+- Engine-limited gaps: in-page JS navigation stayed HTTP:80 `tls=false`;
+  iframe child HTTP was not requested and showed `Blocked as mixed
+  content`; POST form stayed HTTP:80 with body `field=post-value`;
+  redirect hops/subresources cannot be upgraded with Servo 0.9 rules/
+  embedder hooks.
+- Smoke/design: fresh config logs 0 bytes at 1280×800; Settings AE=0 exact
+  (`34c26fde…8aefc`), Web AE=0 exact (`75fb9640…02e02`), NewTab differs
+  only in the clock/date rect (1142 px, bbox x546–733 y455–467);
+  interaction script rc=0 in both scenarios. See
+  [CHANGELOG.md](CHANGELOG.md) and
+  [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for full details and
+  limits.
 
 ### 1.2.0 shield verification
 
@@ -454,7 +583,8 @@ software GL under Xvfb + llvmpipe at 1280×800, waits for the Fenovia
 window, captures a root screenshot, and prints any non-empty Fenovia log.
 The `docs/native-1.1.0-*` captures were taken with it against the 1.1.0
 layout: both runs exited 0 with empty logs (filenames retained; the design
-is pixel-identical in 1.1.1 and 1.2.0). A manual Xvfb + xdotool interaction pass also
+is pixel-identical in 1.1.1, 1.2.0, and 1.3.0, with only the clock/date
+rect differing). A manual Xvfb + xdotool interaction pass also
 verified real input routing:
 clicking the Settings search-engine control persisted `"search_engine": "Google"`,
 clicking the Restore-tabs checkbox persisted `"restore_tabs": false`, and
@@ -471,7 +601,7 @@ automation is a P0 item in [docs/UPGRADES.md](docs/UPGRADES.md).
   persistence, security model, and limitations.
 - [docs/UPGRADES.md](docs/UPGRADES.md) — prioritized P0–P3 roadmap with
   problems, proposed designs, files, risk, and impact.
-- [CHANGELOG.md](CHANGELOG.md) — release history; 1.2.0 is current.
+- [CHANGELOG.md](CHANGELOG.md) — release history; 1.3.0 is current.
 - [NOTICE.md](NOTICE.md) / [LICENSE](LICENSE) — attribution and MIT terms.
 
 Fenovia stands on [Servo](https://github.com/servo/servo),

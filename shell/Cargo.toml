@@ -1,6 +1,6 @@
 [package]
 name = "fenovia"
-version = "1.2.0"
+version = "1.3.0"
 edition = "2021"
 description = "Fenovia Browser — Verdvia's browser, native Rust shell embedding Servo"
 license = "MIT"

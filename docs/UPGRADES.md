@@ -1,15 +1,21 @@
 # Fenovia upgrades and roadmap
 
-Status for release **1.2.0** (2026-12-24). P0.1 (background WebView
+Status for release **1.3.0** (2026-12-24). P0.1 (background WebView
 throttling) and P0.2 (liquid background cost) are implemented in 1.1.1
-(and unchanged in 1.2.0). P0.3 (request filters, user lists, cookie
+(and unchanged since). P0.3 (request filters, user lists, cookie
 hardening) is implemented in 1.2.0 in the engine-limited form described
-below. All other items below are **not yet fully implemented**. This is a
-prioritized engineering roadmap, not a feature claim. Items are ordered P0
-(do first) through P3 (longer term); each lists the problem, a proposed
-design, likely files, risk/effort, and expected impact. Designs are
-proposals and must be checked against the Servo 0.9 API actually available
-at implementation time.
+below. P0.4 (HTTPS-first navigations with fallback) is implemented in
+1.3.0 in the engine-limited form described below, and P0.5 (error pages
+and crash recovery) is implemented in 1.3.0 via the synthetic crash hook
+described below (the real panic path was not forced). All other items
+below are **not yet fully implemented**. This is a prioritized
+engineering roadmap, not a feature claim. Items are ordered P0 (do first)
+through P3 (longer term); each lists the problem, a proposed design,
+likely files, risk/effort, and expected impact. Designs are proposals and
+must be checked against the Servo 0.9 API actually available at
+implementation time. Scope note: in this roadmap order, the next P0 items
+after P0.3 were P0.4 and P0.5; address-bar suggestions is P1.3 and was
+not part of the 1.3.0 wave.
 
 Current architecture and exact behavior are documented in
 [ARCHITECTURE.md](ARCHITECTURE.md); released changes are in
@@ -249,25 +255,113 @@ Current architecture and exact behavior are documented in
 
 ### P0.4 HTTPS-first for all navigations with fallback
 
-- **Status:** Not yet implemented.
-- **Problem:** The Upgrade to HTTPS shield rewrites only inside
-  `navigate_active` (address bar, bookmarks, internal links that call the
-  same command). CLI startup URLs, in-page link navigation, redirects, and
-  restored HTTP tabs are not upgraded. Local/private bypasses are correct,
-  but there is no fallback when HTTPS fails, and no visible state when an
-  upgrade happens or fails.
-- **Proposed design:** Extract a shared `secure_navigation_target(url,
-  settings)` policy in `url_util.rs` and call it from CLI startup, session
-  restore, in-window navigation, and any delegate redirect hook Servo
-  exposes. Keep localhost/loopback/private IPv4/`::1`/`.local`/
-  `.localhost` exclusions. On HTTPS connect/TLS failure, offer or perform
-  a one-shot HTTP fallback (bounded to avoid loops), record the downgrade
-  choice per host for the session, and surface it in the address bar or
-  shield popup. Add tests for exclusions, port handling, and fallback
-  state.
-- **Files:** `shell/src/url_util.rs`, `shell/src/main.rs` (`App::resumed`,
-  `navigate_active`, navigation/redirect hooks), `shell/src/storage.rs` if
-  any fallback preference is persisted.
+- **Status:** Implemented in 1.3.0 (partial — engine-limited).
+- **Implemented in 1.3.0:**
+  - `shell/src/url_util.rs`: `SecureTarget { url, upgraded }`,
+    `navigation_host_key`, and
+    `secure_navigation_target(url, shield_https, downgraded_hosts)`.
+    Only `http` is upgraded when the HTTPS shield is on (shield off and
+    non-http/https unchanged); `is_local_host` skips localhost/loopback/
+    private IPv4/`::1`/`.local`/`.localhost`; per-session downgraded host
+    keys are respected; an upgrade changes the scheme to `https`, drops
+    an explicit `:80`, and preserves non-80 ports, path, query, and
+    fragment. 6 new tests (url_util total 18).
+  - `shell/src/main.rs`: the shared policy is applied in `new_tab` (CLI
+    startup URLs, restored-session tabs, reopened closed tabs) and
+    `navigate_active` (address bar, new-tab dials, bookmarks, history,
+    Home/OpenPage, and the preliminary download-URL upgrade check/start).
+    Session-only `https_downgraded: RefCell<HashSet<String>>` plus
+    per-tab `https_fallback: Option<HttpsFallback>` and
+    `fallback_in_progress` track downgrades and the one-shot attempt.
+  - One-shot HTTPS→HTTP fallback fires on exact Servo error titles at
+    `LoadStatus::Complete`
+    (`page_error::from_servo_error_title`: `Error loading page` /
+    `Certificate error`); `LoadStatus::Stopped` is not used because
+    failures emit Started/URL/title/HeadParsed/Complete, and
+    `notify_page_title_changed` skips error titles. If an upgraded HTTPS
+    URL fails and its normalized host key is not yet downgraded: record
+    the host in the session downgrade set, clear the fallback, set the
+    tab URL/title to the original HTTP URL, rewrite the newest history
+    entry from the failed HTTPS URL to the original HTTP URL with a
+    host-placeholder title, kick the sweep, and
+    `webview.load(original_http)`. Subsequent navigations to that host
+    use HTTP directly for the rest of the session. A second failure
+    yields the native `HttpsFallbackFailed` card and no loop.
+    History/provenance/session save are updated. Downgrade is surfaced
+    only by the existing address bar showing `http://...`; no new UI
+    chrome/badge was added. Direct un-upgraded HTTPS failures produce
+    Load/Certificate native errors without fallback. A guard ignores
+    stale initial `about:blank` callbacks racing an address-bar
+    navigation so fallback metadata is not cleared and blank URLs do not
+    overwrite the pending navigation.
+- **Evidence (1.3.0):** Fixed local proxy/CONNECT+CA fixture
+  (`/tmp/fenovia-p04`, fixed pages, no external network):
+  - App-controlled HTTPS coverage baseline **0/2** (CLI
+    `http://page.test/secure.html` HTTP:80 `tls=false`; restored session
+    HTTP:80 `tls=false`) → after **2/2 HTTPS:443 `tls=true`** with state
+    session `https://...`. Address bar was already 1/1 HTTPS both.
+  - Local exclusions: CLI `http://127.0.0.1:8765/light.html` and address
+    bar `http://localhost:8765/light.html` stayed HTTP direct in both
+    (no proxy/upgrade; titles `Light`). Unit tests cover
+    localhost/loopback/private IPv4/`::1`/`.local`/`.localhost` and
+    port 80 vs 8080 plus downgraded hosts.
+  - Fallback: baseline `http://tlsfail.test/fallback.html` upgraded to
+    HTTPS and failed (2× CONNECT :443), had no HTTP fallback and no
+    `/fallback.html` GET, title `Error loading page — Fenovia`. After:
+    2× CONNECT :443 `tls=true` (Servo retry) then 1× CONNECT :80 +
+    HTTP GET `/fallback.html`, title `Fallback Page — Fenovia`, address
+    bar/state `http://tlsfail.test/fallback.html`, no loop. Then
+    `http://tlsfail.test/second.html` in the same session went directly
+    over HTTP GET; `tlsfail:443` CONNECT count stayed 2→2 (**delta 0**),
+    title `Second Page — Fenovia`. Fresh CLI and session-restore
+    fallback passed the same 2× :443 + 1× :80 + HTTP GET.
+  - Both-fail: `http://bad.test/fail.html` did 2× CONNECT :443 + 2×
+    CONNECT :80 (bounded, no loop) and showed the native card message
+    `The secure connection failed and the HTTP fallback also failed.`
+    Baseline did 2× :80 only with a raw error.
+  - Smoke: fresh config logs 0 bytes at 1280×800; Settings/Web AE=0
+    exact (`34c26fde…8aefc`, `75fb9640…02e02`), NewTab only clock/date
+    rect (1142 px, bbox x546–733 y455–467); interaction script rc=0.
+- **What remains / engine-limited gaps:**
+  - In-page JS navigation: after the initial document upgrades HTTPS,
+    script navigation to `http://page.test/secure.html` stayed HTTP:80
+    `tls=false`. Servo 0.9 has no safe delegate/policy hook for in-page
+    navigations (cancel+load risks a pending-navigation wedge;
+    `request_navigation` lacks frame/method info; global
+    `network_enforce_tls_enabled` breaks local/private exclusions and
+    lacks fallback).
+  - Iframe: after a top-level HTTPS document, child
+    `http://page.test/frame-child.html` was not requested; Servo showed
+    `Blocked as mixed content` (baseline loaded the child over HTTP).
+  - POST/non-GET forms: an HTTP POST action still went HTTP:80
+    (`field=post-value`); form bodies/API limits prevent upgrading.
+  - Redirect hops/subresources cannot be upgraded with real embedder
+    hooks (Servo reports the original URL on redirects and exposes no
+    mutation/redirect hook).
+  - The address bar is the only downgrade indicator (no new UI chrome),
+    and the downgrade set is session-only. Error-triggered fallback
+    relies on exact Servo error titles.
+- **Problem (pre-1.3.0):** The Upgrade to HTTPS shield rewrote only
+  inside `navigate_active` (address bar, bookmarks, internal links that
+  call the same command). CLI startup URLs, in-page link navigation,
+  redirects, and restored HTTP tabs were not upgraded. Local/private
+  bypasses were correct, but there was no fallback when HTTPS failed, and
+  no visible state when an upgrade happened or failed.
+- **Original proposed design:** Extract a shared
+  `secure_navigation_target(url, settings)` policy in `url_util.rs` and
+  call it from CLI startup, session restore, in-window navigation, and
+  any delegate redirect hook Servo exposes. Keep
+  localhost/loopback/private IPv4/`::1`/`.local`/`.localhost` exclusions.
+  On HTTPS connect/TLS failure, offer or perform a one-shot HTTP fallback
+  (bounded to avoid loops), record the downgrade choice per host for the
+  session, and surface it in the address bar or shield popup. Add tests
+  for exclusions, port handling, and fallback state.
+- **Files (implemented):** `shell/src/url_util.rs`,
+  `shell/src/main.rs` (`new_tab`, `navigate_active`, `secure_target`,
+  `HttpsFallback`, `handle_servo_load_error`,
+  `notify_load_status_changed`, `notify_url_changed`,
+  `sync_chrome_location`), docs (`docs/ARCHITECTURE.md`, `README.md`,
+  `CHANGELOG.md`, this file). No persisted-state schema change.
 - **Risk / effort:** Medium-high (M/L): redirect interception depends on
   Servo APIs; fallback logic must not create loops or downgrade silently.
 - **Expected impact:** High: consistent HTTPS-first behavior for every
@@ -275,23 +369,103 @@ Current architecture and exact behavior are documented in
 
 ### P0.5 Error pages and crash recovery
 
-- **Status:** Not yet implemented.
-- **Problem:** Load/network failures have no dedicated UI, and
-  `notify_crashed` only sets the tab title to `Page crashed`. There is no
-  retry/reload action, no recovery of the tab after a crash, and no error
-  state in the content area.
-- **Proposed design:** Track per-tab error state from delegate load
-  status/crash/error events (including main-frame network failures where
-  Servo reports them). Draw a native error page in the content rect with
-  the URL, concise error text, Retry/Reload, and Back actions; keep chrome
-  and tabs usable. On crash, replace the tab's content with the error
-  state and offer reload that recreates or reloads the WebView safely.
-  Add a way to test synthetic error states.
-- **Files:** `shell/src/main.rs` (`Tab`, `Page` or new per-tab error
-  enum, `Delegate`, `paint_webview`, `draw_internal_page`), `theme.rs`,
-  `icons.rs` for any new icon.
-- **Risk / effort:** Medium (M): error event coverage varies by Servo API;
-  avoid keeping stale WebViews or double-loading after retry.
+- **Status:** Implemented in 1.3.0 (synthetic crash hook; real panic
+  path not forced).
+- **Implemented in 1.3.0:**
+  - New `shell/src/page_error.rs` (5 unit tests): `ErrorKind { Load,
+    Certificate, HttpsFallbackFailed, Crash }`, `PageError { url,
+    retry_url, kind, detail }`, constructors `load`, `certificate`,
+    `https_fallback_failed`, `crash`,
+    `from_servo_error_title` (exact `Error loading page` /
+    `Certificate error` titles from Servo's built-in error HTML),
+    headings/messages/action labels (`Retry` for load/cert/fallback,
+    `Reload` for crash), and crash-detail sanitization (control chars/
+    newlines collapsed to spaces, trimmed, `None` if empty, 160-char cap
+    plus `…`). Total suite 69 tests.
+  - Native error page in the content rect using the existing glass-card/
+    pill design language (`glass_surface` card, heading, URL, wrapped
+    message, violet Retry/Reload pill, Back pill disabled when the
+    WebView cannot go back). No chrome/toolbar changes. `Tab.error:
+    Option<PageError>`; when active, the WebView is hidden/unfocused via
+    `sync_webview_focus`, frame-ready is ignored, egui owns mouse/
+    keyboard/IME/wheel routing via `active_web_content()`, the liquid
+    shader runs full-screen (scissor only on actual WebView content), and
+    the draw branch skips `paint_webview`.
+  - `Command::ErrorRetry` / `Command::ErrorBack`: Retry clears
+    error/fallback state, applies the shared HTTPS-first policy to
+    `retry_url`, and loads it; Back clears the error and calls
+    `go_back(1)` only if `can_go_back` (disabled otherwise, no-op).
+    Browser Back/Reload/HardReload route to error actions while an error
+    is active; Forward is ignored; find/zoom are gated off the hidden
+    WebView.
+  - Crash: `notify_crashed` now sets a native
+    `PageError::crash(tab.url, tab.url, reason)` (`Page crashed`
+    heading, `Reload` label, sanitized detail), hides the WebView, saves
+    the session, and updates the window title. Reload/Retry clears the
+    error and loads the URL; the WebView handle remains valid and
+    `reload()`/`load()` recover (Servo replaces the pipeline and loads
+    `crash.html`, overridden by the native page).
+  - Synthetic test hook `FENOVIA_TEST_ERROR` (OnceLock; same truthy
+    parsing as other flags; case-insensitive `crash` → crash state, any
+    other truthy value → load state). Injects once on the first Web
+    `LoadStatus::Complete` via `test_error_injected`; consumed once so
+    Retry/Reload loads the real page. Uses the same `PageError`/
+    `draw_error_page` UI path. The synthetic crash sets the crash error
+    UI directly and does **not** invoke `notify_crashed`; the real
+    callback was audited/integrated against the same model.
+- **Evidence (1.3.0):** Fixed local proxy fixture:
+  - Native error pages: baseline `https://bad.test/fail.html` showed
+    Servo raw plain-text `Error loading page — Fenovia`; after showed
+    the native glass card, window title `This page couldn't be loaded —
+    Fenovia`, heading/URL/message/buttons. Direct HTTPS error message:
+    `The page could not be loaded. Check the address and your
+    connection.`, Retry + disabled Back. Baseline had no actions.
+  - Actions (xdotool coords ~Retry(387,532), Back(472,532),
+    Reload(398,532)): disabled Back was a no-op (CONNECT stayed 2);
+    Retry kept the error and CONNECT :443 went 2→4 (+2). History case:
+    load `https://page.test/secure.html`, hit the bad.test error, click
+    Back → returned `Secure Page — Fenovia` within 0.5 s, no extra
+    page.test fetch, bad.test count stayed 2.
+  - Synthetic hook: `FENOVIA_TEST_ERROR=load` on the local light page
+    showed the native load card; Retry loaded real `Light — Fenovia`
+    (2nd GET). `FENOVIA_TEST_ERROR=crash` showed heading `Page crashed`,
+    URL, message `The page crashed while rendering. simulated renderer
+    crash`, Reload + disabled Back; Reload loaded real `Light — Fenovia`
+    (2nd GET). Hook consumed once; real `notify_crashed` not invoked.
+  - Smoke: 0-byte logs, Settings/Web AE=0 exact, NewTab only clock/date
+    rect, interaction script rc=0.
+- **What remains / limitations:** Detection uses exact Servo built-in
+  error titles at `LoadStatus::Complete` (heuristic; `Stopped` is not
+  used because failures emit Started/URL/title/HeadParsed/Complete), so
+  other failure titles may not produce the native state. The synthetic
+  crash hook does not force a real renderer panic or invoke
+  `notify_crashed`; the real callback path is integrated but only the
+  synthetic UI path was exercised in the fixture. There is no crash
+  stack/crash report UI, no session restore of error state, and no new
+  chrome. Address-bar downgrade is surfaced only by the address bar;
+  address-bar suggestions (P1.3) is not implemented.
+- **Problem (pre-1.3.0):** Load/network failures had no dedicated UI,
+  and `notify_crashed` only set the tab title to `Page crashed`. There
+  was no retry/reload action, no recovery of the tab after a crash, and
+  no error state in the content area.
+- **Original proposed design:** Track per-tab error state from delegate
+  load status/crash/error events (including main-frame network failures
+  where Servo reports them). Draw a native error page in the content
+  rect with the URL, concise error text, Retry/Reload, and Back actions;
+  keep chrome and tabs usable. On crash, replace the tab's content with
+  the error state and offer reload that recreates or reloads the WebView
+  safely. Add a way to test synthetic error states.
+- **Files (implemented):** `shell/src/page_error.rs` (new),
+  `shell/src/main.rs` (`Tab.error`, `Command::ErrorRetry`/`ErrorBack`,
+  `active_web_content`, `active_error`, `retry_active_error`,
+  `back_from_error`, `handle_servo_load_error`, `notify_crashed`,
+  `notify_load_status_changed`, `notify_url_changed`, `draw_error_page`,
+  `test_error_mode`, `draw`, `sync_webview_focus`,
+  `sync_chrome_location`), `shell/src/url_util.rs` (shared policy used by
+  retry), docs (`docs/ARCHITECTURE.md`, `README.md`, `CHANGELOG.md`,
+  this file). No UI chrome or persisted-schema change.
+- **Risk / effort:** Medium (M): error event coverage varies by Servo
+  API; avoid keeping stale WebViews or double-loading after retry.
 - **Expected impact:** Medium-high: resilient behavior for offline,
   DNS/TLS, and crashed-tab cases; no more silent blank page.
 

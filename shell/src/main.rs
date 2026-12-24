@@ -16,17 +16,20 @@ mod filters;
 mod icons;
 mod keyutils;
 mod liquid;
+mod page_error;
 mod shortcuts;
 mod storage;
 mod theme;
 mod url_util;
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::error::Error;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use downloads::DownloadRecord;
+use page_error::{ErrorKind, PageError};
 
 use egui::{
     text::{CCursor, CCursorRange},
@@ -106,6 +109,13 @@ impl Page {
     }
 }
 
+#[derive(Clone, Debug)]
+struct HttpsFallback {
+    original: Url,
+    upgraded: Url,
+    host_key: String,
+}
+
 struct Tab {
     webview: WebView,
     id: WebViewId,
@@ -117,6 +127,9 @@ struct Tab {
     focused: bool,
     shown: bool,
     size: (u32, u32),
+    https_fallback: Option<HttpsFallback>,
+    fallback_in_progress: bool,
+    error: Option<PageError>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -263,6 +276,8 @@ enum Command {
     ClearHistory,
     Zoom(f32),
     ZoomReset,
+    ErrorRetry,
+    ErrorBack,
     ShieldChanged,
     ToggleRestoreTabs,
     CycleSearchEngine,
@@ -295,6 +310,8 @@ struct AppState {
     frames_ready_active: Cell<u64>,
     frames_ready_ignored: Cell<u64>,
     stats_next: Cell<Option<std::time::Instant>>,
+    https_downgraded: RefCell<HashSet<String>>,
+    test_error_injected: Cell<bool>,
 }
 
 fn stats_enabled() -> bool {
@@ -305,6 +322,22 @@ fn stats_enabled() -> bool {
         };
         let normalized = value.to_string_lossy().trim().to_ascii_lowercase();
         !matches!(normalized.as_str(), "" | "0" | "false" | "no" | "off")
+    })
+}
+
+fn test_error_mode() -> Option<ErrorKind> {
+    static MODE: std::sync::OnceLock<Option<ErrorKind>> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let value = std::env::var_os("FENOVIA_TEST_ERROR")?;
+        let normalized = value.to_string_lossy().trim().to_ascii_lowercase();
+        if matches!(normalized.as_str(), "" | "0" | "false" | "no" | "off") {
+            return None;
+        }
+        if normalized == "crash" {
+            Some(ErrorKind::Crash)
+        } else {
+            Some(ErrorKind::Load)
+        }
     })
 }
 
@@ -378,6 +411,39 @@ impl AppState {
             .unwrap_or(Page::NewTab)
     }
 
+    fn active_web_content(&self) -> bool {
+        let index = self.active_tab_index();
+        self.tabs
+            .borrow()
+            .get(index)
+            .map(|tab| tab.page == Page::Web && tab.error.is_none())
+            .unwrap_or(false)
+    }
+
+    fn active_error(&self) -> Option<PageError> {
+        let index = self.active_tab_index();
+        self.tabs
+            .borrow()
+            .get(index)
+            .and_then(|tab| tab.error.clone())
+    }
+
+    fn secure_target(&self, url: &Url) -> (Url, Option<HttpsFallback>) {
+        let shield_https = self.persisted.borrow().shield_https;
+        let downgraded = self.https_downgraded.borrow();
+        let target = url_util::secure_navigation_target(url, shield_https, &downgraded);
+        let fallback = if target.upgraded {
+            Some(HttpsFallback {
+                original: url.clone(),
+                upgraded: target.url.clone(),
+                host_key: url_util::navigation_host_key(url.host_str().unwrap_or("")),
+            })
+        } else {
+            None
+        };
+        (target.url, fallback)
+    }
+
     fn cursor_over_chrome_or_popup(&self, position: PhysicalPosition<f64>, scale: f32) -> bool {
         let scale = if scale > 0.0 { scale } else { 1.0 };
         let pos = Pos2::new(position.x as f32 / scale, position.y as f32 / scale);
@@ -437,7 +503,7 @@ impl AppState {
         {
             let mut tabs = self.tabs.borrow_mut();
             for (i, tab) in tabs.iter_mut().enumerate() {
-                let active_web = i == index && tab.page == Page::Web;
+                let active_web = i == index && tab.page == Page::Web && tab.error.is_none();
                 let desired_shown = active_web && !suspended;
                 let desired_focused = window_focused && active_web && !suspended;
                 if tab.shown != desired_shown {
@@ -492,7 +558,16 @@ impl AppState {
         self.pressed_web.set(None);
         self.pointer_in_page.set(false);
         self.ime_composing.set(false);
-        let target = url.unwrap_or_else(|| Url::parse("about:blank").unwrap());
+        let (target, https_fallback) = match (page, url) {
+            (Page::Web, Some(requested)) => {
+                let (target, fallback) = self.secure_target(&requested);
+                (target, fallback)
+            }
+            (_, url) => (
+                url.unwrap_or_else(|| Url::parse("about:blank").unwrap()),
+                None,
+            ),
+        };
         let webview = WebViewBuilder::new(&self.servo, self.offscreen.clone())
             .url(target.clone())
             .hidpi_scale_factor(Scale::new(self.window.scale_factor() as f32))
@@ -518,6 +593,9 @@ impl AppState {
                 focused: true,
                 shown: true,
                 size: (0, 0),
+                https_fallback,
+                fallback_in_progress: false,
+                error: None,
             });
         }
         let index = self.tabs.borrow().len() - 1;
@@ -565,28 +643,22 @@ impl AppState {
 
     fn navigate_active(&self, address: &str) {
         let search_engine = self.persisted.borrow().search_engine.clone();
-        let mut address = url_util::normalize_address(address, &search_engine);
-        let shield_https = self.persisted.borrow().shield_https;
-        if shield_https {
-            if let Ok(mut url) = Url::parse(&address) {
-                if url.scheme() == "http"
-                    && url
-                        .host_str()
-                        .map(|host| !url_util::is_local_host(host))
-                        .unwrap_or(false)
-                {
-                    let _ = url.set_scheme("https");
-                    if url.port() == Some(80) {
-                        let _ = url.set_port(None);
-                    }
-                    address = url.to_string();
-                }
+        let address = url_util::normalize_address(address, &search_engine);
+        let resolved = match Url::parse(&address) {
+            Ok(parsed) => {
+                let (target, fallback) = self.secure_target(&parsed);
+                (Some(target), fallback)
             }
-        }
-        if url_util::is_download_url(&address) {
-            self.start_download(&address);
-            self.navigate_active("fenovia://downloads");
-            return;
+            Err(_) => (None, None),
+        };
+        let (target_url, https_fallback) = resolved;
+        if let Some(target) = &target_url {
+            let canonical = target.to_string();
+            if url_util::is_download_url(&canonical) {
+                self.start_download(&canonical);
+                self.navigate_active("fenovia://downloads");
+                return;
+            }
         }
         let index = self.active_tab_index();
         if let Some(page) = Page::from_address(&address) {
@@ -595,22 +667,29 @@ impl AppState {
                 if let Some(tab) = tabs.get_mut(index) {
                     tab.page = page;
                     tab.title = Arc::from(page.title());
+                    tab.error = None;
+                    tab.https_fallback = None;
+                    tab.fallback_in_progress = false;
+                    tab.needs_paint = true;
                 }
             }
-        } else if let Ok(url) = Url::parse(&address) {
-            let canonical = url.to_string();
+        } else if let Some(target) = target_url {
+            let canonical = target.to_string();
             let loaded = {
                 let mut tabs = self.tabs.borrow_mut();
                 tabs.get_mut(index).map(|tab| {
                     tab.page = Page::Web;
                     tab.url = canonical.clone();
                     tab.title = Arc::from(url_util::host_of(&canonical));
+                    tab.error = None;
+                    tab.https_fallback = https_fallback;
+                    tab.fallback_in_progress = false;
                     tab.needs_paint = true;
                     (tab.webview.clone(), tab.zoom)
                 })
             };
             if let Some((webview, zoom)) = loaded {
-                webview.load(url);
+                webview.load(target);
                 if (zoom - 1.0).abs() > 0.001 {
                     webview.set_page_zoom(zoom);
                 }
@@ -645,13 +724,7 @@ impl AppState {
             self.window.request_redraw();
             return;
         }
-        let active_is_web = {
-            let tabs = self.tabs.borrow();
-            tabs.get(self.active_tab_index())
-                .map(|tab| tab.page == Page::Web)
-                .unwrap_or(false)
-        };
-        if !active_is_web {
+        if !self.active_web_content() {
             return;
         }
         let script = format!(
@@ -732,7 +805,7 @@ impl AppState {
                 }
                 self.surrender_focus(&["findinput", "location", "bigsearch"]);
                 self.sync_chrome_location();
-                if self.active_page() == Page::Web {
+                if self.active_web_content() {
                     if let Some(webview) = self.active_webview() {
                         webview.set_focused(true);
                     }
@@ -792,6 +865,8 @@ impl AppState {
                 | Command::Forward
                 | Command::Reload
                 | Command::HardReload
+                | Command::ErrorRetry
+                | Command::ErrorBack
                 | Command::CancelDownload(_)
                 | Command::RemoveDownload(_)
                 | Command::WindowMinimize
@@ -896,40 +971,56 @@ impl AppState {
             Command::ActivateTab(index) => self.activate_tab(index),
             Command::Back => {
                 if self.active_page() == Page::Web {
-                    self.kick_sweep();
-                    self.with_active_webview(|w| w.go_back(1));
+                    if self.active_error().is_some() {
+                        self.back_from_error();
+                    } else {
+                        self.kick_sweep();
+                        self.with_active_webview(|w| w.go_back(1));
+                    }
                 } else {
                     self.window.request_redraw();
                 }
             }
             Command::Forward => {
                 if self.active_page() == Page::Web {
-                    self.kick_sweep();
-                    self.with_active_webview(|w| w.go_forward(1));
+                    if self.active_error().is_none() {
+                        self.kick_sweep();
+                        self.with_active_webview(|w| w.go_forward(1));
+                    }
                 } else {
                     self.window.request_redraw();
                 }
             }
             Command::Reload => {
-                let index = self.active_tab_index();
-                let page = self.tabs.borrow().get(index).map(|t| t.page);
-                if page == Some(Page::Web) {
-                    self.kick_sweep();
-                    self.with_active_webview(|w| w.reload());
+                if self.active_error().is_some() {
+                    self.retry_active_error();
                 } else {
-                    self.window.request_redraw();
+                    let index = self.active_tab_index();
+                    let page = self.tabs.borrow().get(index).map(|t| t.page);
+                    if page == Some(Page::Web) {
+                        self.kick_sweep();
+                        self.with_active_webview(|w| w.reload());
+                    } else {
+                        self.window.request_redraw();
+                    }
                 }
             }
             Command::HardReload => {
-                let index = self.active_tab_index();
-                let page = self.tabs.borrow().get(index).map(|t| t.page);
-                if page == Some(Page::Web) {
-                    self.kick_sweep();
-                    self.with_active_webview(|w| w.reload());
+                if self.active_error().is_some() {
+                    self.retry_active_error();
                 } else {
-                    self.window.request_redraw();
+                    let index = self.active_tab_index();
+                    let page = self.tabs.borrow().get(index).map(|t| t.page);
+                    if page == Some(Page::Web) {
+                        self.kick_sweep();
+                        self.with_active_webview(|w| w.reload());
+                    } else {
+                        self.window.request_redraw();
+                    }
                 }
             }
+            Command::ErrorRetry => self.retry_active_error(),
+            Command::ErrorBack => self.back_from_error(),
             Command::Home => self.navigate_active("fenovia://newtab"),
             Command::ToggleBookmark => {
                 let index = self.active_tab_index();
@@ -994,7 +1085,7 @@ impl AppState {
                 self.window.request_redraw();
             }
             Command::Find(text) => {
-                if !text.is_empty() {
+                if !text.is_empty() && self.active_web_content() {
                     let script = format!(
                         "window.find({})",
                         serde_json::to_string(&text).unwrap_or_default()
@@ -1035,32 +1126,36 @@ impl AppState {
                 self.window.request_redraw();
             }
             Command::Zoom(factor) => {
-                let index = self.active_tab_index();
-                let changed = {
-                    let mut tabs = self.tabs.borrow_mut();
-                    tabs.get_mut(index).map(|tab| {
-                        tab.zoom = (tab.zoom * factor).clamp(0.3, 3.0);
-                        tab.needs_paint = true;
-                        (tab.webview.clone(), tab.zoom)
-                    })
-                };
-                if let Some((webview, zoom)) = changed {
-                    webview.set_page_zoom(zoom);
+                if self.active_web_content() {
+                    let index = self.active_tab_index();
+                    let changed = {
+                        let mut tabs = self.tabs.borrow_mut();
+                        tabs.get_mut(index).map(|tab| {
+                            tab.zoom = (tab.zoom * factor).clamp(0.3, 3.0);
+                            tab.needs_paint = true;
+                            (tab.webview.clone(), tab.zoom)
+                        })
+                    };
+                    if let Some((webview, zoom)) = changed {
+                        webview.set_page_zoom(zoom);
+                    }
                 }
                 self.window.request_redraw();
             }
             Command::ZoomReset => {
-                let index = self.active_tab_index();
-                let webview = {
-                    let mut tabs = self.tabs.borrow_mut();
-                    tabs.get_mut(index).map(|tab| {
-                        tab.zoom = 1.0;
-                        tab.needs_paint = true;
-                        tab.webview.clone()
-                    })
-                };
-                if let Some(webview) = webview {
-                    webview.set_page_zoom(1.0);
+                if self.active_web_content() {
+                    let index = self.active_tab_index();
+                    let webview = {
+                        let mut tabs = self.tabs.borrow_mut();
+                        tabs.get_mut(index).map(|tab| {
+                            tab.zoom = 1.0;
+                            tab.needs_paint = true;
+                            tab.webview.clone()
+                        })
+                    };
+                    if let Some(webview) = webview {
+                        webview.set_page_zoom(1.0);
+                    }
                 }
                 self.window.request_redraw();
             }
@@ -1162,6 +1257,196 @@ impl AppState {
             persisted.downloads = records;
             save_persisted(&persisted);
         }
+    }
+
+    fn retry_active_error(&self) {
+        let index = self.active_tab_index();
+        let captured = {
+            let tabs = self.tabs.borrow();
+            tabs.get(index).and_then(|tab| {
+                tab.error
+                    .as_ref()
+                    .map(|error| (error.retry_url.clone(), tab.url.clone(), tab.zoom))
+            })
+        };
+        let Some((retry_url, fallback_url, _zoom)) = captured else {
+            return;
+        };
+        let parsed = Url::parse(&retry_url)
+            .or_else(|_| Url::parse(&fallback_url))
+            .ok();
+        let Some(parsed) = parsed else {
+            return;
+        };
+        let (target, https_fallback) = self.secure_target(&parsed);
+        let canonical = target.to_string();
+        let loaded = {
+            let mut tabs = self.tabs.borrow_mut();
+            tabs.get_mut(index).map(|tab| {
+                tab.error = None;
+                tab.https_fallback = https_fallback;
+                tab.fallback_in_progress = false;
+                tab.page = Page::Web;
+                tab.url = canonical.clone();
+                tab.title = Arc::from(url_util::host_of(&canonical));
+                tab.needs_paint = true;
+                (tab.webview.clone(), tab.zoom)
+            })
+        };
+        if let Some((webview, zoom)) = loaded {
+            webview.load(target);
+            if (zoom - 1.0).abs() > 0.001 {
+                webview.set_page_zoom(zoom);
+            }
+        }
+        self.record_provenance(&canonical, "");
+        self.pointer_in_page.set(false);
+        self.pressed_web.set(None);
+        self.kick_sweep();
+        self.sync_chrome_location();
+        self.sync_webview_focus();
+        self.update_window_title();
+        self.save_session();
+        self.window.request_redraw();
+    }
+
+    fn back_from_error(&self) {
+        let index = self.active_tab_index();
+        let webview = {
+            let tabs = self.tabs.borrow();
+            tabs.get(index).and_then(|tab| {
+                if tab.error.is_some() {
+                    Some(tab.webview.clone())
+                } else {
+                    None
+                }
+            })
+        };
+        let Some(webview) = webview else {
+            return;
+        };
+        if !webview.can_go_back() {
+            return;
+        }
+        {
+            let mut tabs = self.tabs.borrow_mut();
+            if let Some(tab) = tabs.get_mut(index) {
+                tab.error = None;
+                tab.https_fallback = None;
+                tab.fallback_in_progress = false;
+                tab.needs_paint = true;
+                tab.title = Arc::from(url_util::host_of(&tab.url));
+            }
+        }
+        self.pointer_in_page.set(false);
+        self.pressed_web.set(None);
+        self.kick_sweep();
+        webview.go_back(1);
+        self.sync_chrome_location();
+        self.sync_webview_focus();
+        self.update_window_title();
+        self.save_session();
+        self.window.request_redraw();
+    }
+
+    fn handle_servo_load_error(&self, webview: &WebView, title: &str) -> bool {
+        let id = webview.id();
+        let webview_url = webview.url().map(|url| {
+            normalized_url(url.as_str())
+                .map(|parsed| parsed.to_string())
+                .unwrap_or_else(|| url.to_string())
+        });
+        let snapshot = {
+            let tabs = self.tabs.borrow();
+            tabs.iter()
+                .find(|tab| tab.id == id && tab.page == Page::Web)
+                .map(|tab| {
+                    (
+                        tab.url.clone(),
+                        tab.https_fallback.clone(),
+                        tab.fallback_in_progress,
+                        tab.error.is_some(),
+                    )
+                })
+        };
+        let Some((tab_url, fallback, fallback_in_progress, has_error)) = snapshot else {
+            return false;
+        };
+        if has_error {
+            return true;
+        }
+        let failed_url = match webview_url {
+            Some(url) if is_http_url(&url) => url,
+            _ => tab_url,
+        };
+        if let Some(fb) = fallback.clone() {
+            if same_url(&failed_url, fb.upgraded.as_str()) {
+                let already_downgraded = self.https_downgraded.borrow().contains(&fb.host_key);
+                if !already_downgraded {
+                    self.https_downgraded
+                        .borrow_mut()
+                        .insert(fb.host_key.clone());
+                    let original_canonical = fb.original.to_string();
+                    let host_title = url_util::host_of(&original_canonical);
+                    {
+                        let mut persisted = self.persisted.borrow_mut();
+                        if let Some(entry) = persisted.history.first_mut() {
+                            if same_url(&entry.1, &failed_url) {
+                                entry.1 = original_canonical.clone();
+                                entry.0 = host_title.clone();
+                            }
+                        }
+                        save_persisted(&persisted);
+                    }
+                    {
+                        let mut tabs = self.tabs.borrow_mut();
+                        if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == id) {
+                            tab.https_fallback = None;
+                            tab.error = None;
+                            tab.fallback_in_progress = true;
+                            tab.url = original_canonical;
+                            tab.title = Arc::from(url_util::host_of(&tab.url));
+                            tab.needs_paint = true;
+                        }
+                    }
+                    self.pointer_in_page.set(false);
+                    self.pressed_web.set(None);
+                    webview.load(fb.original.clone());
+                    self.kick_sweep();
+                    self.sync_chrome_location();
+                    self.update_window_title();
+                    self.save_session();
+                    self.window.request_redraw();
+                    return true;
+                }
+            }
+        }
+        let error = if fallback_in_progress {
+            PageError::https_fallback_failed(failed_url.clone(), failed_url.clone())
+        } else {
+            match PageError::from_servo_error_title(title, failed_url.clone(), failed_url.clone()) {
+                Some(error) => error,
+                None => return false,
+            }
+        };
+        {
+            let mut tabs = self.tabs.borrow_mut();
+            if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == id) {
+                tab.error = Some(error.clone());
+                tab.title = Arc::from(error.heading());
+                tab.needs_paint = false;
+                tab.https_fallback = None;
+                tab.fallback_in_progress = false;
+                tab.url = failed_url;
+            }
+        }
+        self.pointer_in_page.set(false);
+        self.pressed_web.set(None);
+        self.save_session();
+        self.update_window_title();
+        self.sync_webview_focus();
+        self.window.request_redraw();
+        true
     }
 
     fn apply_shield(&self) {
@@ -1271,7 +1556,12 @@ impl servo::WebViewDelegate for Delegate {
             let mut accepted = false;
             for (i, tab) in tabs.iter_mut().enumerate() {
                 if tab.id == id {
-                    if i == active_index && tab.page == Page::Web && tab.shown && !suspended {
+                    if i == active_index
+                        && tab.page == Page::Web
+                        && tab.error.is_none()
+                        && tab.shown
+                        && !suspended
+                    {
                         tab.needs_paint = true;
                         accepted = true;
                     }
@@ -1294,27 +1584,31 @@ impl servo::WebViewDelegate for Delegate {
 
     fn notify_page_title_changed(&self, webview: WebView, title: Option<String>) {
         let state = unsafe { &*self.0 };
-        if let Some(title) = title.filter(|t| !t.is_empty()) {
-            let id = webview.id();
-            let tab_url = {
-                let mut tabs = state.tabs.borrow_mut();
-                if let Some(tab) = tabs.iter_mut().find(|t| t.id == id) {
-                    if tab.page == Page::Web {
-                        tab.title = Arc::from(title.as_str());
-                        Some(tab.url.clone())
-                    } else {
-                        None
-                    }
+        state.window.request_redraw();
+        let Some(title) = title.filter(|t| !t.is_empty()) else {
+            return;
+        };
+        if PageError::from_servo_error_title(&title, "", "").is_some() {
+            return;
+        }
+        let id = webview.id();
+        let tab_url = {
+            let mut tabs = state.tabs.borrow_mut();
+            if let Some(tab) = tabs.iter_mut().find(|t| t.id == id) {
+                if tab.page == Page::Web && tab.error.is_none() {
+                    tab.title = Arc::from(title.as_str());
+                    Some(tab.url.clone())
                 } else {
                     None
                 }
-            };
-            if let Some(tab_url) = tab_url {
-                state.update_history_title(&tab_url, &title);
+            } else {
+                None
             }
-            state.update_window_title();
+        };
+        if let Some(tab_url) = tab_url {
+            state.update_history_title(&tab_url, &title);
         }
-        state.window.request_redraw();
+        state.update_window_title();
     }
 
     fn load_web_resource(&self, _webview: WebView, load: WebResourceLoad) {
@@ -1356,26 +1650,97 @@ impl servo::WebViewDelegate for Delegate {
                 state.kick_sweep();
             }
             LoadStatus::Complete => {
-                if let Some(title) = webview.page_title() {
-                    if !title.is_empty() {
-                        let id = webview.id();
-                        let tab_url = {
-                            let mut tabs = state.tabs.borrow_mut();
-                            if let Some(tab) = tabs.iter_mut().find(|t| t.id == id) {
-                                if tab.page == Page::Web && tab.title.as_ref() != title.as_str() {
-                                    tab.title = Arc::from(title.as_str());
-                                    Some(tab.url.clone())
+                let id = webview.id();
+                let tab_state = {
+                    let tabs = state.tabs.borrow();
+                    tabs.iter()
+                        .find(|tab| tab.id == id && tab.page == Page::Web)
+                        .map(|tab| (tab.error.is_some(), tab.url.clone()))
+                };
+                if let Some((has_error, tab_url)) = tab_state {
+                    if has_error {
+                        state.sync_webview_focus();
+                        state.window.request_redraw();
+                        return;
+                    }
+                    let webview_url = webview.url().map(|url| {
+                        normalized_url(url.as_str())
+                            .map(|parsed| parsed.to_string())
+                            .unwrap_or_else(|| url.to_string())
+                    });
+                    let url_matches = match &webview_url {
+                        Some(webview_url) => same_url(webview_url, &tab_url),
+                        None => true,
+                    };
+                    if let Some(mode) = test_error_mode() {
+                        if !state.test_error_injected.replace(true) {
+                            let error = match mode {
+                                ErrorKind::Crash => PageError::crash(
+                                    tab_url.clone(),
+                                    tab_url,
+                                    "simulated renderer crash",
+                                ),
+                                _ => PageError::load(tab_url.clone(), tab_url),
+                            };
+                            {
+                                let mut tabs = state.tabs.borrow_mut();
+                                if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == id) {
+                                    tab.error = Some(error.clone());
+                                    tab.title = Arc::from(error.heading());
+                                    tab.needs_paint = false;
+                                    tab.https_fallback = None;
+                                    tab.fallback_in_progress = false;
+                                }
+                            }
+                            state.pointer_in_page.set(false);
+                            state.pressed_web.set(None);
+                            state.save_session();
+                            state.update_window_title();
+                            state.sync_webview_focus();
+                            state.window.request_redraw();
+                            return;
+                        }
+                    }
+                    if let Some(title) = webview.page_title() {
+                        if !title.is_empty()
+                            && PageError::from_servo_error_title(&title, "", "").is_some()
+                        {
+                            state.handle_servo_load_error(&webview, &title);
+                            state.sync_webview_focus();
+                            state.window.request_redraw();
+                            return;
+                        }
+                    }
+                    if url_matches {
+                        let mut tabs = state.tabs.borrow_mut();
+                        if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == id) {
+                            if tab.page == Page::Web {
+                                tab.https_fallback = None;
+                                tab.fallback_in_progress = false;
+                            }
+                        }
+                    }
+                    if let Some(title) = webview.page_title() {
+                        if !title.is_empty() {
+                            let tab_url = {
+                                let mut tabs = state.tabs.borrow_mut();
+                                if let Some(tab) = tabs.iter_mut().find(|t| t.id == id) {
+                                    if tab.page == Page::Web && tab.title.as_ref() != title.as_str()
+                                    {
+                                        tab.title = Arc::from(title.as_str());
+                                        Some(tab.url.clone())
+                                    } else {
+                                        None
+                                    }
                                 } else {
                                     None
                                 }
-                            } else {
-                                None
+                            };
+                            if let Some(tab_url) = tab_url {
+                                state.update_window_title();
+                                state.update_history_title(&tab_url, &title);
+                                state.save_session();
                             }
-                        };
-                        if let Some(tab_url) = tab_url {
-                            state.update_window_title();
-                            state.update_history_title(&tab_url, &title);
-                            state.save_session();
                         }
                     }
                 }
@@ -1394,25 +1759,49 @@ impl servo::WebViewDelegate for Delegate {
         let id = webview.id();
         let mut changed = false;
         let mut known_web_tab = false;
+        let mut ignored_error = false;
+        let mut ignored_stale = false;
         let mut tab_title = None;
         {
             let mut tabs = state.tabs.borrow_mut();
             if let Some(tab) = tabs.iter_mut().find(|t| t.id == id) {
                 if tab.page == Page::Web {
-                    known_web_tab = true;
-                    if tab.url != url_string {
-                        let host_changed =
-                            url_util::host_of(&tab.url) != url_util::host_of(&url_string);
-                        let title_empty = tab.title.is_empty();
-                        tab.url = url_string.clone();
-                        if host_changed || title_empty {
-                            tab.title = Arc::from(url_util::host_of(&url_string));
+                    let stale_blank = url_string == "about:blank"
+                        && tab.url != url_string
+                        && is_http_url(&tab.url);
+                    if stale_blank {
+                        ignored_stale = true;
+                    } else if tab.error.is_some() {
+                        ignored_error = true;
+                    } else {
+                        if let Some(fallback) = &tab.https_fallback {
+                            if !same_url(&url_string, fallback.upgraded.as_str()) {
+                                tab.https_fallback = None;
+                                tab.fallback_in_progress = false;
+                            }
                         }
-                        changed = true;
+                        known_web_tab = true;
+                        if tab.url != url_string {
+                            let host_changed =
+                                url_util::host_of(&tab.url) != url_util::host_of(&url_string);
+                            let title_empty = tab.title.is_empty();
+                            tab.url = url_string.clone();
+                            if host_changed || title_empty {
+                                tab.title = Arc::from(url_util::host_of(&url_string));
+                            }
+                            changed = true;
+                        }
+                        tab_title = Some(tab.title.to_string());
                     }
-                    tab_title = Some(tab.title.to_string());
                 }
             }
+        }
+        if ignored_stale {
+            return;
+        }
+        if ignored_error {
+            state.window.request_redraw();
+            return;
         }
         if !known_web_tab {
             return;
@@ -1460,15 +1849,28 @@ impl servo::WebViewDelegate for Delegate {
         eprintln!("[fenovia] renderer crashed: {reason}");
         let state = unsafe { &*self.0 };
         let id = webview.id();
-        {
+        let changed = {
             let mut tabs = state.tabs.borrow_mut();
             if let Some(tab) = tabs.iter_mut().find(|t| t.id == id) {
-                tab.title = Arc::from("Page crashed");
-                tab.needs_paint = true;
+                let error = PageError::crash(tab.url.clone(), tab.url.clone(), &reason);
+                tab.error = Some(error.clone());
+                tab.title = Arc::from(error.heading());
+                tab.needs_paint = false;
+                tab.https_fallback = None;
+                tab.fallback_in_progress = false;
+                true
+            } else {
+                false
             }
+        };
+        if changed {
+            state.pointer_in_page.set(false);
+            state.pressed_web.set(None);
+            state.save_session();
+            state.update_window_title();
+            state.sync_webview_focus();
+            state.window.request_redraw();
         }
-        state.update_window_title();
-        state.window.request_redraw();
     }
 }
 
@@ -1492,6 +1894,12 @@ fn strip_fragment(url: &str) -> &str {
 
 fn normalized_url(url: &str) -> Option<Url> {
     Url::parse(url).ok()
+}
+
+fn is_http_url(url: &str) -> bool {
+    normalized_url(url)
+        .map(|parsed| matches!(parsed.scheme(), "http" | "https"))
+        .unwrap_or(false)
 }
 
 fn same_url(a: &str, b: &str) -> bool {
@@ -1731,11 +2139,22 @@ impl AppState {
             .get(active_index)
             .map(|(_, p)| *p)
             .unwrap_or(Page::NewTab);
+        let active_error = self
+            .tabs
+            .borrow()
+            .get(active_index)
+            .and_then(|tab| tab.error.clone());
         let (can_back, can_forward) = if active_page == Page::Web {
             self.tabs
                 .borrow()
                 .get(active_index)
-                .map(|tab| (tab.webview.can_go_back(), tab.webview.can_go_forward()))
+                .map(|tab| {
+                    if tab.error.is_some() {
+                        (tab.webview.can_go_back(), false)
+                    } else {
+                        (tab.webview.can_go_back(), tab.webview.can_go_forward())
+                    }
+                })
                 .unwrap_or((false, false))
         } else {
             (false, false)
@@ -1777,7 +2196,7 @@ impl AppState {
             }
             None => Vec2::new(9.0, 9.0),
         };
-        let liquid_visible = if active_page == Page::Web {
+        let liquid_visible = if active_page == Page::Web && active_error.is_none() {
             Rect::from_min_max(full.min, Pos2::new(full.max.x, full.min.y + top_h))
         } else {
             full
@@ -2208,7 +2627,11 @@ impl AppState {
 
         // ---- Content ----
         if active_page == Page::Web {
-            self.paint_webview(&ctx, content_rect);
+            if let Some(error) = &active_error {
+                self.draw_error_page(ui, content_rect, &pal, error, can_back, &mut commands);
+            } else {
+                self.paint_webview(&ctx, content_rect);
+            }
         } else {
             self.draw_internal_page(
                 ui,
@@ -2290,6 +2713,118 @@ impl AppState {
 
         *self.chrome.borrow_mut() = chrome;
         commands
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_error_page(
+        &self,
+        ui: &mut egui::Ui,
+        rect: Rect,
+        pal: &Palette,
+        error: &PageError,
+        can_back: bool,
+        commands: &mut Vec<Command>,
+    ) {
+        let painter = ui.painter().with_clip_rect(rect);
+        let card_w = (rect.width() - 24.0).min(620.0).max(10.0);
+        let inner_w = (card_w - 52.0).max(10.0);
+        let lh = |size: f32| size * 1.45;
+        let heading = error.heading();
+        let url_text = fit_text(&painter, &error.url, outfit(13.0, 400), inner_w);
+        let message = error.message();
+        let message_galley = painter.layout(message, outfit(14.0, 400), pal.dim, inner_w);
+        let message_h = message_galley.size().y;
+        let button_h = 34.0f32;
+        let card_h = 28.0 + lh(27.0) + 10.0 + lh(13.0) + 14.0 + message_h + 22.0 + button_h + 28.0;
+        let top = (rect.min.y + (rect.height() - card_h) / 2.0).max(rect.min.y + 28.0);
+        let card_rect = Rect::from_min_size(
+            Pos2::new(rect.min.x + (rect.width() - card_w) / 2.0, top),
+            Vec2::new(card_w, card_h),
+        );
+        glass_surface(&painter, card_rect, 26.0, pal.glass, pal);
+        let ix = card_rect.left() + 26.0;
+        let mut y = card_rect.top() + 28.0;
+        left_text(
+            &painter,
+            Pos2::new(ix, y + lh(27.0) / 2.0),
+            heading,
+            outfit(27.0, 500),
+            pal.text,
+        );
+        y += lh(27.0) + 10.0;
+        left_text(
+            &painter,
+            Pos2::new(ix, y + lh(13.0) / 2.0),
+            &url_text,
+            outfit(13.0, 400),
+            pal.dim,
+        );
+        y += lh(13.0) + 14.0;
+        painter.galley(Pos2::new(ix, y), message_galley, pal.dim);
+        y += message_h + 22.0;
+
+        let btn_font = outfit(14.0, 500);
+        let primary_label = error.action_label();
+        let primary_w = measure(&painter, primary_label, btn_font.clone()) + 36.0;
+        let primary_rect = Rect::from_min_size(Pos2::new(ix, y), Vec2::new(primary_w, button_h));
+        let primary_resp = ui.allocate_rect(primary_rect, Sense::click());
+        let primary_fill = if primary_resp.hovered() {
+            lerp_color(pal.vio, Color32::from_rgb(255, 255, 255), 0.12)
+        } else {
+            pal.vio
+        };
+        rounded_fill(&painter, primary_rect, 10.0, primary_fill);
+        centred_text(
+            &painter,
+            primary_rect.center(),
+            primary_label,
+            btn_font.clone(),
+            pal.ink,
+        );
+        if primary_resp.clicked() {
+            commands.push(Command::ErrorRetry);
+        }
+
+        let back_label = "Back";
+        let back_w = measure(&painter, back_label, btn_font.clone()) + 36.0;
+        let back_rect = Rect::from_min_size(
+            Pos2::new(primary_rect.right() + 10.0, y),
+            Vec2::new(back_w, button_h),
+        );
+        let back_resp = ui.allocate_rect(back_rect, Sense::click());
+        let back_fill = if can_back && back_resp.hovered() {
+            lerp_color(pal.select_bg, pal.text, 0.08)
+        } else {
+            pal.select_bg
+        };
+        rounded_fill(&painter, back_rect, 10.0, back_fill);
+        rounded_stroke(
+            &painter,
+            back_rect,
+            10.0,
+            Stroke::new(
+                1.0_f32,
+                if can_back {
+                    pal.line
+                } else {
+                    with_alpha(pal.line, 96)
+                },
+            ),
+        );
+        centred_text(
+            &painter,
+            back_rect.center(),
+            back_label,
+            btn_font,
+            if can_back {
+                pal.text
+            } else {
+                with_alpha(pal.text, 82)
+            },
+        );
+        if can_back && back_resp.clicked() {
+            commands.push(Command::ErrorBack);
+        }
     }
 
     fn paint_webview(&self, ctx: &egui::Context, rect: Rect) {
@@ -3405,6 +3940,8 @@ impl ApplicationHandler<WakerEvent> for App {
             frames_ready_active: Cell::new(0),
             frames_ready_ignored: Cell::new(0),
             stats_next: Cell::new(None),
+            https_downgraded: RefCell::new(HashSet::new()),
+            test_error_injected: Cell::new(false),
         });
         state
             .servo
@@ -3544,14 +4081,14 @@ impl ApplicationHandler<WakerEvent> for App {
                     .egui
                     .borrow_mut()
                     .on_window_event(&state.window, &event);
-                let active_page = state.active_page();
+                let active_web = state.active_web_content();
                 let scale = state.window.scale_factor() as f32;
                 let over_chrome = state.cursor_over_chrome_or_popup(*position, scale);
-                if active_page == Page::Web && !over_chrome {
+                if active_web && !over_chrome {
                     state.pointer_in_page.set(true);
                     let toolbar_height = state.chrome.borrow().toolbar_height;
                     state.send_mouse_move(*position, toolbar_height, scale);
-                } else if state.pointer_in_page.replace(false) && active_page == Page::Web {
+                } else if state.pointer_in_page.replace(false) && active_web {
                     state.with_active_webview(|webview| {
                         webview.notify_input_event(InputEvent::MouseLeftViewport(
                             MouseLeftViewportEvent::default(),
@@ -3566,7 +4103,7 @@ impl ApplicationHandler<WakerEvent> for App {
                     .borrow_mut()
                     .on_window_event(&state.window, &event);
                 state.pointer_in_page.set(false);
-                if state.active_page() == Page::Web {
+                if state.active_web_content() {
                     state.with_active_webview(|webview| {
                         webview.notify_input_event(InputEvent::MouseLeftViewport(
                             MouseLeftViewportEvent::default(),
@@ -3586,13 +4123,12 @@ impl ApplicationHandler<WakerEvent> for App {
                 if response.repaint {
                     state.window.request_redraw();
                 }
-                let active_page = state.active_page();
                 let cursor = state.cursor.get();
                 let scale = state.window.scale_factor() as f32;
                 let over_chrome = state.cursor_over_chrome_or_popup(cursor, scale);
                 match element_state {
                     ElementState::Pressed => {
-                        if active_page == Page::Web && !over_chrome {
+                        if state.active_web_content() && !over_chrome {
                             {
                                 let mut chrome = state.chrome.borrow_mut();
                                 chrome.location_focused = false;
@@ -3653,10 +4189,11 @@ impl ApplicationHandler<WakerEvent> for App {
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let active_page = state.active_page();
+                let active_web = state.active_web_content();
                 let cursor = state.cursor.get();
                 let scale = state.window.scale_factor() as f32;
                 let over_chrome = state.cursor_over_chrome_or_popup(cursor, scale);
-                if over_chrome || active_page != Page::Web {
+                if over_chrome || !active_web {
                     let _ = state
                         .egui
                         .borrow_mut()
@@ -3671,7 +4208,7 @@ impl ApplicationHandler<WakerEvent> for App {
                         let mut c = state.chrome.borrow_mut();
                         c.page_scroll = (c.page_scroll - dy).max(0.0);
                     }
-                } else if !over_chrome {
+                } else if active_web && !over_chrome {
                     let (delta_x, delta_y, mode) = match delta {
                         MouseScrollDelta::LineDelta(dx, dy) => {
                             ((dx * 76.0) as f64, (dy * 76.0) as f64, WheelMode::DeltaLine)
@@ -3732,7 +4269,7 @@ impl ApplicationHandler<WakerEvent> for App {
             WindowEvent::KeyboardInput {
                 event: key_event, ..
             } => {
-                let active_page = state.active_page();
+                let active_web = state.active_web_content();
                 let (location_focused, menu_open, shield_open, find_open) = {
                     let chrome = state.chrome.borrow();
                     (
@@ -3755,14 +4292,10 @@ impl ApplicationHandler<WakerEvent> for App {
                     && !mods.control_key()
                     && !mods.alt_key()
                     && !mods.super_key();
-                let forward_escape = escape_pressed
-                    && !browser_overlay
-                    && !egui_wants_keyboard
-                    && active_page == Page::Web;
-                let escape_to_egui = bare_escape
-                    && active_page == Page::Web
-                    && egui_wants_keyboard
-                    && !browser_overlay;
+                let forward_escape =
+                    escape_pressed && !browser_overlay && !egui_wants_keyboard && active_web;
+                let escape_to_egui =
+                    bare_escape && active_web && egui_wants_keyboard && !browser_overlay;
                 if !forward_escape && !escape_to_egui {
                     if let Some(shortcut) = shortcuts::from_winit(key_event, state.modifiers.get())
                     {
@@ -3774,7 +4307,7 @@ impl ApplicationHandler<WakerEvent> for App {
                         return;
                     }
                 }
-                let egui_owns = active_page != Page::Web || egui_wants_keyboard || browser_overlay;
+                let egui_owns = !active_web || egui_wants_keyboard || browser_overlay;
                 if egui_owns {
                     let response = state
                         .egui
@@ -3796,7 +4329,7 @@ impl ApplicationHandler<WakerEvent> for App {
                     .egui
                     .borrow_mut()
                     .on_window_event(&state.window, &event);
-                let active_page = state.active_page();
+                let active_web = state.active_web_content();
                 let egui_wants_keyboard = state.egui_wants_keyboard();
                 let (location_focused, menu_open, shield_open, find_open) = {
                     let chrome = state.chrome.borrow();
@@ -3807,7 +4340,7 @@ impl ApplicationHandler<WakerEvent> for App {
                         chrome.find_open,
                     )
                 };
-                if active_page == Page::Web
+                if active_web
                     && !egui_wants_keyboard
                     && !location_focused
                     && !menu_open

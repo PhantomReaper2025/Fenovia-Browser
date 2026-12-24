@@ -143,6 +143,47 @@ pub fn host_of(url: &str) -> String {
     }
 }
 
+/// Result of applying the shared HTTPS-first navigation policy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SecureTarget {
+    pub url: url::Url,
+    pub upgraded: bool,
+}
+
+/// Normalized key for per-host session downgrade tracking.
+pub fn navigation_host_key(host: &str) -> String {
+    host.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// Shared HTTPS-first navigation policy.
+pub fn secure_navigation_target(
+    url: &url::Url,
+    shield_https: bool,
+    downgraded_hosts: &std::collections::HashSet<String>,
+) -> SecureTarget {
+    let mut target = url.clone();
+    let mut upgraded = false;
+
+    if shield_https && url.scheme() == "http" {
+        if let Some(host) = url.host_str() {
+            if !is_local_host(host)
+                && !downgraded_hosts.contains(&navigation_host_key(host))
+                && target.set_scheme("https").is_ok()
+            {
+                if target.port() == Some(80) {
+                    let _ = target.set_port(None);
+                }
+                upgraded = true;
+            }
+        }
+    }
+
+    SecureTarget {
+        url: target,
+        upgraded,
+    }
+}
+
 /// Returns whether a URL path ends with a known download file extension.
 pub fn is_download_url(url: &str) -> bool {
     let parsed = match Url::parse(url) {
@@ -678,6 +719,112 @@ mod tests {
         assert_eq!(sanitize_filename("LPT9"), "_LPT9");
         assert_eq!(sanitize_filename("console.txt"), "console.txt");
         assert_eq!(sanitize_filename("com0.txt"), "com0.txt");
+    }
+
+    #[test]
+    fn secure_navigation_target_upgrades_remote_http_requests() {
+        let downgraded = std::collections::HashSet::new();
+
+        let target = secure_navigation_target(
+            &Url::parse("http://example.com/path?q=1#f").unwrap(),
+            true,
+            &downgraded,
+        );
+        assert!(target.upgraded);
+        assert_eq!(target.url.as_str(), "https://example.com/path?q=1#f");
+
+        let target = secure_navigation_target(
+            &Url::parse("http://example.com:80/a").unwrap(),
+            true,
+            &downgraded,
+        );
+        assert!(target.upgraded);
+        assert_eq!(target.url.as_str(), "https://example.com/a");
+        assert_eq!(target.url.port(), None);
+
+        let target = secure_navigation_target(
+            &Url::parse("http://example.com:8080/a").unwrap(),
+            true,
+            &downgraded,
+        );
+        assert!(target.upgraded);
+        assert_eq!(target.url.port(), Some(8080));
+        assert_eq!(target.url.as_str(), "https://example.com:8080/a");
+    }
+
+    #[test]
+    fn secure_navigation_target_leaves_non_http_schemes_unchanged() {
+        let downgraded = std::collections::HashSet::new();
+        for raw in [
+            "https://example.com/",
+            "fenovia://history",
+            "file:///tmp/x",
+            "mailto:a@b",
+            "about:blank",
+        ] {
+            let input = Url::parse(raw).unwrap();
+            let target = secure_navigation_target(&input, true, &downgraded);
+            assert_eq!(target.url, input);
+            assert!(!target.upgraded);
+        }
+
+        let https = Url::parse("https://example.com:443/a").unwrap();
+        let target = secure_navigation_target(&https, true, &downgraded);
+        assert_eq!(target.url, https);
+        assert!(!target.upgraded);
+    }
+
+    #[test]
+    fn secure_navigation_target_respects_shield_flag() {
+        let downgraded = std::collections::HashSet::new();
+        let input = Url::parse("http://example.com/").unwrap();
+        let target = secure_navigation_target(&input, false, &downgraded);
+        assert_eq!(target.url, input);
+        assert!(!target.upgraded);
+    }
+
+    #[test]
+    fn secure_navigation_target_excludes_local_hosts() {
+        let downgraded = std::collections::HashSet::new();
+        for raw in [
+            "http://localhost/",
+            "http://127.0.0.1/",
+            "http://10.0.0.2/",
+            "http://192.168.1.5/",
+            "http://172.16.0.1/",
+            "http://[::1]/",
+            "http://router.local/",
+            "http://x.localhost/",
+        ] {
+            let input = Url::parse(raw).unwrap();
+            let target = secure_navigation_target(&input, true, &downgraded);
+            assert_eq!(target.url, input, "should stay http: {raw}");
+            assert!(!target.upgraded, "should not upgrade: {raw}");
+        }
+    }
+
+    #[test]
+    fn secure_navigation_target_respects_downgraded_hosts() {
+        let mut downgraded = std::collections::HashSet::new();
+        downgraded.insert(navigation_host_key("Example.COM."));
+
+        let input = Url::parse("http://example.com/x").unwrap();
+        let target = secure_navigation_target(&input, true, &downgraded);
+        assert_eq!(target.url, input);
+        assert!(!target.upgraded);
+
+        let other = Url::parse("http://other.example/x").unwrap();
+        let target = secure_navigation_target(&other, true, &downgraded);
+        assert_eq!(target.url.as_str(), "https://other.example/x");
+        assert!(target.upgraded);
+    }
+
+    #[test]
+    fn navigation_host_key_trims_dots_and_lowercases() {
+        assert_eq!(navigation_host_key("  Example.COM.  "), "example.com");
+        assert_eq!(navigation_host_key("Example.COM..."), "example.com");
+        assert_eq!(navigation_host_key("example.com"), "example.com");
+        assert_eq!(navigation_host_key(""), "");
     }
 
     #[test]

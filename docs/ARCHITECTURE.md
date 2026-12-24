@@ -1,6 +1,6 @@
 # Fenovia architecture
 
-This document describes release **1.1.1** (2026-12-24). Fenovia is Verdvia's
+This document describes release **1.2.0** (2026-12-24). Fenovia is Verdvia's
 browser: a single native Rust process embedding Servo for web rendering and
 drawing Phantom's liquid-glass chrome in egui over it. The old 0.2-era
 `fenovia.py` / `servoshell --headless` process boundary is gone. For the
@@ -19,8 +19,9 @@ prioritized list of what is still missing, see
 │        │        └── WebView render_to_parent_callback (blit offscreen)          │
 │        │                                                                        │
 │        ├── Servo 0.9 (servo crate, webgl feature)                               │
-│        │        ├── WebView per tab, WebViewDelegate (Delegate)                 │
-│        │        ├── UserContentManager (document.cookie blocker script)         │
+│        │        ├── WebView per tab, WebViewDelegate + GlobalDelegate          │
+│        │        ├── filters::FilterList (bundled + user filters.txt)            │
+│        │        ├── UserContentManager (document.cookie shield script)          │
 │        │        └── offscreen GL render → window GL context                     │
 │        │                                                                        │
 │        ├── downloads.rs  DownloadManager (worker threads, ureq+rustls)          │
@@ -43,9 +44,14 @@ Modules:
   conversion, adapted from Servoshell (MPL-2.0; attribution in
   `NOTICE.md`).
 - `storage.rs` — paths, crash-safe JSON writes, corrupt-state backup.
-- `url_util.rs` — address normalization, search engines, tracker host
-  matching, download-URL detection, percent-decoding, filename sanitization
-  and unique paths.
+- `url_util.rs` — address normalization, search engines, download-URL
+  detection, percent-decoding, filename sanitization and unique paths.
+  Tracker-host matching moved to `filters.rs` in 1.2.0.
+- `filters.rs` — request filter engine: bundled curated domain list, ABP/uBO
+  subset parser, dynamic-programming URL matcher, options, exceptions, user
+  `filters.txt` loader, rule statistics. Also uses the direct
+  `content-security-policy = "0.9"` dependency (already locked at 0.9.0)
+  for Servo `Destination` type mapping in `main.rs`.
 - `downloads.rs` — threaded `DownloadManager`, records, cancellation,
   progress updates, `.part` handling.
 - `shortcuts.rs` — pure key/modifier mapping and repeatability, unit-tested
@@ -72,8 +78,12 @@ Startup:
 3. `Persisted` state is loaded from `storage::state_path()`;
    `DownloadManager::new` recovers active records as `interrupted`; changes
    are written back if recovery altered them.
-4. `UserContentManager` is created and `apply_shield()` adds the cookie
-   script if enabled.
+4. `UserContentManager` is created, `FilterList::load_user_file` loads the
+   bundled rules plus `$XDG_CONFIG_HOME/fenovia/filters.txt` (fallback
+   `$HOME/.config/fenovia/filters.txt`, same directory as `state.json`),
+   `GlobalDelegate` is installed with `servo.set_delegate(...)`, and
+   `apply_shield()` adds the cookie script (and clears the cookie jar) if
+   the cookie shield is enabled.
 5. With no CLI URLs: if `restore_tabs` is false or the saved session is
    empty, one New tab is opened; otherwise each saved entry is reopened as
    a native page or web tab, and `session_active` is restored. With CLI
@@ -201,8 +211,9 @@ Runtime-only state:
 - `AppState`: window, Servo, offscreen context, `DownloadManager`, egui,
   `RefCell<Vec<Tab>>`, active index, chrome, persisted state, current
   modifiers and cursor, `UserContentManager`, cookie script handle,
-  session-only `blocked: Cell<u64>` (tracker request count), closed flag,
-  window focus flag, `occluded: Cell<bool>` (fed by
+  `filters: FilterList`, session-only `blocked: Cell<u64>` (incremented
+  once per matching filter interception callback — see "Request filters"),
+  closed flag, window focus flag, `occluded: Cell<bool>` (fed by
   `WindowEvent::Occluded`), `pressed_web: Option<(WebViewId,
   ServoMouseButton)>`, `pointer_in_page`, `ime_composing`, and session
   frame counters `frames_drawn`, `frames_painted`, `frames_ready_active`,
@@ -272,7 +283,10 @@ URL template, and unknown values fall back to DuckDuckGo.
 
 `Delegate(*const AppState)` implements `servo::WebViewDelegate`; the raw
 pointer is safe only because `AppState` lives for the whole event loop and
-callbacks run while it is alive. Callbacks:
+callbacks run while it is alive. `GlobalDelegate(*const AppState)`
+implements `servo::ServoDelegate` with the same pointer lifetime and is
+installed once with `servo.set_delegate(Rc::new(GlobalDelegate(...)))`.
+Callbacks on the WebView delegate:
 
 - `notify_new_frame_ready(webview)` — acceptance is filtered and coalesced:
   a frame is accepted only when the WebView belongs to the active tab,
@@ -285,11 +299,24 @@ callbacks run while it is alive. Callbacks:
 - `notify_page_title_changed(webview, title)` — for non-empty titles on a
   `Page::Web` tab, stores the title, updates the matching history entry's
   title, updates the window title, and redraws.
-- `load_web_resource(webview, load)` — if tracker blocking is on and the
-  request is not for the main frame and the host matches
-  `is_tracker_host`, increments the session-only blocked counter, builds an
-  empty `WebResourceResponse` for the URL, intercepts and finishes the load,
-  and returns. Otherwise the load is left to continue normally.
+- `load_web_resource(webview, load)` — when tracker blocking is on,
+  evaluates the request against `AppState.filters` with source `"webview"`
+  (document host taken from `request.referrer_url`); on a match increments
+  the session blocked counter and cancels the load (`intercept` a
+  `WebResourceResponse` then `.cancel()`, a network error / `Load
+  cancelled`, not an empty 200). Otherwise the load continues normally.
+  Embedder `WebView::load` main-frame loads also arrive here (and are
+  cancelled on a match, with the tab title falling back to the host).
+  `load_web_resource` covers main documents, iframes, scripts/workers,
+  styles, images, fonts, media, XHR/fetch, EventSource/WebSocket handshakes,
+  prefetch/favicon, and redirect re-fetch.
+- `request_navigation(webview, request)` — when tracker blocking is on,
+  evaluates script/iframe main-or-subframe navigation requests with the
+  current WebView URL's host as document host and resource type `Document`;
+  on a match records a block with source `"navigation"` and calls
+  `request.deny()`. Non-matching requests simply drop, which allows them.
+  Embedder `WebView::load` bypasses this hook but is still caught by
+  `load_web_resource`.
 - `notify_load_status_changed(webview, status)` — `Started` kicks the
   loading sweep; `Complete` refreshes title/history when a Web tab's page
   title is non-empty and differs from the stored title, updates the window
@@ -305,6 +332,79 @@ callbacks run while it is alive. Callbacks:
 - `notify_crashed(webview, reason, ...)` — logs to stderr, sets the tab
   title to `Page crashed`, updates the window title, and redraws. There is
   no error page or recovery workflow yet.
+
+`GlobalDelegate::load_web_resource(load)` routes requests that have no
+WebView target (beacons, CSP reports, service-worker-originated loads) to
+the same filter evaluation with source `"global"`. It has no first-party
+attribution or WebView handle, so party/domain options are evaluated with
+no document host; service workers are disabled by default in this build.
+
+## Request filters (P0.3, `filters.rs`)
+
+`FilterList` holds parsed block rules and `@@` exception rules plus
+`ListStats { blocks, exceptions, user_blocks, user_exceptions, skipped }`.
+Startup parses the bundled `BUNDLED_RULES` (90 unique domains: the 56 prior
+tracker hosts plus 34 curated ad/analytics/social-pixel domains such as
+`adform.net`, `adsafeprotected.com`, `bat.bing.com`, `ct.pinterest.com`,
+`tr.snapchat.com`, `cdn.branch.io`) and then the optional user file at
+`$XDG_CONFIG_HOME/fenovia/filters.txt` (fallback
+`$HOME/.config/fenovia/filters.txt`, i.e. `state_path()`'s directory with
+file name `filters.txt`). A missing file is silent; unreadable files and
+skipped/invalid user rules log once as `[fenovia] filters: ...`; a valid
+file is silent. Rule changes require restarting Fenovia.
+
+Supported subset:
+
+- Comments (`!`, `#`) and blank lines ignored; hosts-file lines
+  (`0.0.0.0`, `127.0.0.1`, `::` followed by a domain) become `||domain^`.
+- Patterns: `||` domain anchor at hostname label boundaries, `^` separator
+  (end or not ASCII alphanumeric/`_`/`-`/`.`/`%`), `*` wildcard, leading
+  single `|` start anchor, trailing single `|` end anchor, and literal
+  substrings. Matching is case-insensitive against the canonical URL minus
+  its fragment and uses a dynamic-programming byte matcher (no regex
+  crate).
+- Options after the last `$`: resource types `document`, `subdocument`/
+  `frame`, `script`, `stylesheet`/`css`, `image`, `font`,
+  `xmlhttprequest`/`xhr`, `websocket`, `media`, `ping`, `other` and
+  negated `~type`; party options `third-party`/`3p`, `~third-party`/`~3p`,
+  `first-party`/`1p`, `~first-party`/`~1p`; `domain=a|b|~c` (positives
+  require a matching document host, negatives reject; no host makes
+  positives fail). Unknown or empty options skip the whole rule. Regex
+  (`/.../`) and cosmetic rules (`##`, `#@#`, `#?#`, `#$#`, `#%#`) are
+  skipped and counted.
+- `@@` exceptions are checked before blocks and override them; the first
+  matching block rule's raw trimmed line is returned (and logged). Same-site
+  is label-boundary suffix/equality (IPs are equal-only); there is no
+  Public Suffix List.
+
+Resource-type mapping from `content_security_policy::Destination`:
+`Document`→Document; `Frame`/`IFrame`→Subdocument; `Script`/`Worker`/
+`SharedWorker`/`ServiceWorker`/`AudioWorklet`/`PaintWorklet`→Script;
+`Style`/`Xslt`→Stylesheet; `Image`→Image; `Font`→Font; `Audio`/`Video`/
+`Track`→Media; `Report`→Ping; `None` with an `Upgrade: websocket` header→
+WebSocket; other `None` (fetch/XHR/EventSource/beacon)→XmlHttpRequest;
+`Embed`/`Object`/`Manifest`/`Json`/`Text`/`WebIdentity`→Other. Redirects
+are covered only as re-fetched loads whose reported URL has the engine bug
+described under "Known limitations".
+
+Block semantics and counting: a matching request is cancelled by
+`load.intercept(WebResourceResponse::new(url)).cancel()` (network error /
+`Load cancelled`; main-frame embedder loads end with the host fallback
+title). Cancelling classic scripts can emit Servo script-crate `ERROR`
+lines on stderr and page console errors. The shield popup counter
+(`blocked`) increments once per matching interception callback, keeping the
+1.1.x baseline semantics and footer text (`"{n} tracker requests blocked"`,
+shown only when `n > 0`, session-only). It does not dedupe requests: the
+parser's speculative prefetch issues an extra fetch through the same
+interceptor after the first `</script>` end tag, so the real fetch plus
+prefetch each produce a genuine blocking callback and counter increment;
+both must be blocked so the speculative fetch cannot leak. A first script
+before the first `</script>` (for example a Google Analytics snippet) sees
+one callback. `FENOVIA_SHIELD_LOG` (truthy; same parsing as `FENOVIA_STILL`;
+unset silent) prints `[fenovia] shield block source=<webview|global|
+navigation> host=<host> type=<Debug type> rule=<raw rule>` per callback to
+stderr; default is silent. The callback exposes no request body, initiator,
+or request id, and no request modification is forwarded to the network.
 
 ## Input, focus, shortcuts, IME
 
@@ -574,15 +674,48 @@ a 0.8 s gradient underline started on navigation/load start. The design's
   downloads are limited to 4 GiB per record and are written to unique
   `.part` files before rename.
 - **Shield**:
-  - Tracker blocking is a static host/suffix list applied only to
-    non-main-frame loads passed to the WebView delegate's
-    `load_web_resource`; it answers with an empty 200 and counts in a
-    session-only counter. It misses service workers/non-WebView loads and
-    has no filter-list updates.
-  - Cookie blocking adds a `UserScript` overriding `document.cookie` to
-    empty/no-op for new documents, independent of network `Set-Cookie`,
-    HTTP-only cookies, or existing documents.
-  - HTTPS upgrade runs only in `navigate_active` for non-local HTTP URLs
+  - **Tracker/request filtering** evaluates every request exposed through
+    `WebViewDelegate::load_web_resource` (source `"webview"`; main
+    documents, iframes, scripts/workers, styles, images, fonts, media,
+    XHR/fetch, EventSource/WebSocket handshakes, prefetch/favicon, redirect
+    re-fetch), `ServoDelegate::load_web_resource` (source `"global"`;
+    requests with no WebView target such as beacons, CSP reports, and
+    service-worker-originated loads), and `WebViewDelegate::
+    request_navigation` (source `"navigation"`; script/iframe navigations
+    denied before commit). Matching requests are cancelled
+    (`load.intercept(...).cancel()`, network error / `Load cancelled`), not
+    answered with empty 200; cancellation is not forwarded as a request
+    modification, and no request body, initiator, or request id is
+    available. The static bundled list is 90 unique domains plus an
+    optional user `filters.txt` loaded at startup; rule edits require a
+    restart. Limits: redirect targets cannot be matched with the embedded
+    API because Servo 0.9 reports the original URL for followed redirects
+    (see Known limitations), parser prefetch causes duplicate per-callback
+    counts, there is no Public Suffix List, regex/cosmetic rules are
+    skipped, WebSocket filtering covers only the handshake, downloads
+    bypass filters, service-worker loads have no first-party attribution
+    (service workers are disabled by default), and cancelled classic
+    scripts may emit engine/console errors.
+  - **Cookie shielding** combines a `UserContentManager` `UserScript` with
+    jar clearing. When enabled, `apply_shield` sees the script slot
+    transition from none to present (startup with the shield on, or a
+    toggle off→on), calls
+    `servo.site_data_manager().clear_cookies(None)` (clearing public and
+    private jars), then adds `COOKIE_SHIELD_SCRIPT`. The script expires
+    existing readable `document.cookie` names for path `/` and the current
+    directory (best-effort, inside `try/catch`), then overrides
+    `document.cookie` to return `''` and ignore writes. Disabling removes
+    the script; toggling trackers or HTTPS while cookies stay on does not
+    clear the jar again. The script applies to new/reloaded documents only
+    (no automatic reload). Servo 0.9 has no public HTTP Cookie/Set-Cookie
+    policy or hook, no third-party cookie preference, and no response
+    interception; `document.cookie` uses the engine jar with `NonHTTP`, and
+    the only cookie pref is `dom_cookiestore_enabled`. HTTPS `Set-Cookie`,
+    HttpOnly cookies (which remain visible to the network), and cookies set
+    by XHR/Set-Cookie after the document script ran are not blocked; the
+    jar is in-memory for this app and cross-process jar persistence was not
+    observed.
+  - **HTTPS upgrade** runs only in `navigate_active` for non-local HTTP URLs
     and skips localhost/loopback/private IPv4/`::1`/`.local`/`.localhost`;
     no upgrade applies to CLI startup URLs, in-page navigations, redirects,
     or restored HTTP tabs, and there is no fallback.
@@ -618,6 +751,21 @@ The full prioritized roadmap with proposed designs and file lists is in
   is empty in this release.
 - Find: web find uses `window.find` without match counts; internal-page find
   is count-only and does not scroll/highlight.
+- Filters/cookies (P0.3): redirect target URLs cannot be matched because
+  Servo 0.9 reports the original URL with `is_redirect=true` for followed
+  redirects (upstream fix needed to use `request.current_url()` in
+  `request_interceptor.rs`); parser speculative prefetch invokes the
+  interceptor twice for resources after the first `</script>`, and the
+  counter intentionally counts per callback; there is no Public Suffix
+  List; regex and cosmetic rules are skipped; list changes need a restart;
+  WebSocket filtering covers only the handshake; downloads bypass filters;
+  service-worker-originated loads have no first-party attribution; no
+  request body/initiator/request id is available and no request
+  modification is forwarded. Cookie shields are JavaScript plus jar
+  `clear_cookies(None)` on enable, not an HTTP Cookie/Set-Cookie policy:
+  HttpOnly cookies persist, XHR/Set-Cookie cookies after the script runs
+  are not cleared, and existing documents need reload. Cancelling classic
+  scripts can print Servo engine/console errors.
 - Input/accessibility: IME is minimal, accessibility relies on egui's
   defaults, there is no native context/copy/paste menu or drag-and-drop,
   and wheel/touch gesture support is limited (no pinch zoom).
@@ -639,11 +787,17 @@ Unit tests are colocated in the modules and run with:
 cd shell && cargo test --offline
 ```
 
-Current suite: 42 tests — 8 storage (roundtrip, missing/corrupt/empty,
-overwrite cleanup, parent dirs, path resolution), 13 url_util
-(normalization, local hosts, dangerous schemes, search engines, host
-stripping, percent decoding, tracker matching, download detection, filename
-sanitization, Windows reserved names, unique paths), 10 downloads
+Current suite: 58 tests — 17 filters (parser comments/hosts-file
+conversion, domain anchors/spoof rejection, separators/wildcards/anchors/
+case, resource-type options, party options and edge cases, domain options,
+malformed/unknown option skipping, cosmetic/regex skipping, exceptions,
+raw rule return, stats split, user-file missing/valid/skipped loading,
+bundled list cleanliness/uniqueness/90 count, bundled fixture targets and
+old tracker hosts), 8 storage (roundtrip, missing/corrupt/empty, overwrite
+cleanup, parent dirs, path resolution), 12 url_util (normalization, local
+hosts, dangerous schemes, search engines, host stripping, percent decoding,
+download detection, filename sanitization, Windows reserved names, unique
+paths; the old tracker-host test moved to filters), 10 downloads
 (validation, recovery/cap, cancel/remove, change detection, trimming,
 unique part files, cancel flag behavior, recovery of removed/cancelled
 finals, filename/path helpers), 11 shortcuts (Alt, Ctrl, bookmarks/settings,
@@ -652,7 +806,51 @@ Command mapping, repeatability). There are no integration, performance, or
 CI tests in this release; CI and a repeatable performance baseline remain
 P0 items in [UPGRADES.md](UPGRADES.md).
 
-1.1.1 verification (manual, software GL under Xvfb/llvmpipe on a shared
+1.2.0 (P0.3) verification (manual fixed local proxy/CONNECT+CA fixture, no
+external network; 4-rule user list including a beacon rule; baseline
+ignores user lists so the fixture differs only in the new code path):
+
+- `cargo check --offline --locked --all-targets`: 0 warnings;
+  `cargo test --offline --locked`: 58 passed; `cargo build --release
+  --offline --locked`: clean/up to date.
+- Fixture resources blocked, server-confirmed absent: baseline 5 → after
+  14 (+9, +180%): old 5 + new curated 6 + user-list 2 (`userblock.test`,
+  `allow-me.test/blocked.js`) + beacon 1 (`beacon-tracker.test` via
+  `GlobalDelegate`). The exception `allow-me.test/ok.js`, allowed controls
+  `page.test/app.js` and `not-a-tracker.test/ok.png`, and the redirect
+  initial `/redir-pixel` reached the server. The redirect target
+  `ct.pinterest.com/redirected.png` still leaked (Servo 0.9 reports the
+  original URL with `is_redirect=true`).
+- With `FENOVIA_SHIELD_LOG=1`: 26 `[fenovia] shield block` lines = 25
+  `webview` + 1 `global` (21 Script + 4 Image + 1 XmlHttpRequest). This is
+  14 distinct blocked resources with parser-prefetch duplication: 12 direct
+  resources ×2 after the first `</script>` (first GA script ×1) plus the
+  beacon ×1. The counter counts callbacks; the equivalent old-5 baseline
+  would be 9 inferred, not logged; do not claim the popup shows 15.
+- Navigation: baseline `nav.html` → `adform.net/landing.html` loaded
+  (`Ad Landing — Fenovia`); after the title stays `Nav Fixture — Fenovia`,
+  the server sees only page/favicon, and the log records
+  `source=navigation host=adform.net type=Document rule=||adform.net^`.
+  Direct main-frame `http://adform.net/landing.html`: baseline loaded;
+  after server 0 requests, title `adform.net — Fenovia`, log
+  `source=webview`.
+- Cookies: baseline `/cookies.html` → `/cookie-check.png` sent
+  `Cookie: netcookie=1` (no jscookie). After: no Cookie header (netcookie
+  cleared by the script at document start, jscookie never set). A
+  supplemental `Set-Cookie: onlyhttp=1; HttpOnly` fixture still sent
+  `Cookie: onlyhttp=1` (engine limitation). `clear_cookies(None)` startup/
+  toggle behavior is implemented but not externally observable with the
+  in-memory jar.
+- Smoke/design (fresh config, 1280×800, Xvfb/llvmpipe, `FENOVIA_STILL=1`):
+  newtab/settings/web captures rc=0, app logs 0 bytes. Settings AE=0 and
+  sha256 `34c26fde…58aefc` identical to baseline; Web AE=0 and sha256
+  `75fb9640…5f902` identical to baseline; NewTab differs only in the
+  clock/date rect (1078 changed pixels, bbox x564–732 y455–467), so all
+  liquid/UI pixels are identical. The xdotool interaction pass passed both
+  scenarios with empty logs (search_engine Google, restore_tabs false,
+  History title/session, tab-switch titles).
+
+1.1.1 verification (historical, manual, software GL under Xvfb/llvmpipe on a shared
 2-vCPU host, `FENOVIA_STILL=1` unless noted):
 
 - Pixel proof at 1280×800: baseline → 1.1.1 Settings is AE=0 with
@@ -686,7 +884,9 @@ Headless GUI smoke is the manual `scripts/smoke-xvfb.sh` helper
 `FENOVIA_STILL=1`, software GL at 1280×800): it waits for the Fenovia
 window, captures a screenshot, and surfaces any non-empty log. The
 `docs/native-1.1.0-newtab.png` and `docs/native-1.1.0-settings.png`
-captures (taken against the 1.1.0 layout) verified the liquid shader
-compiles and renders with an empty log; the script still forces
+captures (filenames retain the 1.1.0 layout; the layout and design are
+unchanged in 1.2.0) verified the liquid shader compiles and renders with an
+empty log; the 1.2.0 smoke runs also exited 0 at 1280×800 with empty logs
+(see the 1.2.0 verification above). The script still forces
 `FENOVIA_STILL`, does not assert on images or interactions, and there is
 no CI workflow yet.

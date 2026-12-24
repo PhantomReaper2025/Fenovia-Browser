@@ -1,5 +1,210 @@
 # Changelog
 
+## 1.2.0 — 2026-12-24 (P0.3: request filters, user lists, cookie hardening)
+
+Adds P0.3: a request filter engine with a curated offline domain list and a
+user list file, broader request/navigation coverage via both Servo
+delegates plus a navigation hook, explicit request cancellation, opt-in
+shield diagnostics, and stronger JavaScript cookie shielding with cookie-jar
+clearing on enable. This is a minor version because it adds user-facing
+capability, but there are no UI or design changes (the chrome, internal
+pages, and liquid shader are pixel-unchanged) and no persisted-state schema
+changes. P0.1/P0.2 behavior is unchanged from 1.1.1.
+
+### Added
+
+- **Filter engine** (`shell/src/filters.rs`, new; 17 unit tests):
+  - **Bundled curated offline list**: 90 unique domains — all 56 prior
+    tracker hosts plus 34 curated ad/analytics/social-pixel domains,
+    including `adform.net`, `adsafeprotected.com`, `bat.bing.com`,
+    `ct.pinterest.com`, `tr.snapchat.com`, and `cdn.branch.io`.
+  - **ABP/uBO-compatible subset**: `!`/`#` comments; hosts-file lines
+    (`0.0.0.0`/`127.0.0.1`/`:: domain`) converted to `||domain^`; `||`
+    domain anchor at hostname label boundaries; `^` separator (end of URL
+    or a non-alphanumeric byte other than `_`, `-`, `.`, `%`); `*` wildcard;
+    leading single `|` start anchor and trailing single `|` end anchor;
+    literal substrings; case-insensitive matching on the canonical URL
+    minus fragment; a dynamic-programming matcher with no regex crate.
+  - **Options after the last `$`**: resource types (`document`,
+    `subdocument`/`frame`, `script`, `stylesheet`/`css`, `image`, `font`,
+    `xmlhttprequest`/`xhr`, `websocket`, `media`, `ping`, `other`) and
+    negated `~type`; party options (`third-party`/`3p`,
+    `~third-party`/`~3p`, `first-party`/`1p`, `~first-party`/`~1p`);
+    `domain=a|b|~c` (positive entries require a match, negatives reject; no
+    document host makes positive entries fail); unknown or empty options
+    skip the whole rule; regex (`/.../`) and cosmetic
+    (`##`/`#@#`/`#?#`/`#$#`/`#%#`) rules are skipped and counted.
+  - **Semantics**: `@@` exceptions are evaluated first and override blocks;
+    the first matching block rule's raw line is returned. Same-site is
+    label-boundary suffix/equality (IPs equal-only), with no Public Suffix
+    List. Rule changes require a restart.
+  - **User list file**: `$XDG_CONFIG_HOME/fenovia/filters.txt` (fallback
+    `$HOME/.config/fenovia/filters.txt`; same directory as `state.json` via
+    `state_path().with_file_name("filters.txt")`). A missing file is
+    silent; read errors and skipped user rules are logged once as
+    `[fenovia] filters: ...`; a valid file is silent.
+    `FilterList::load_user_file` loads it at startup alongside the bundled
+    rules.
+- **Direct dependency**: `content-security-policy = "0.9"` in
+  `shell/Cargo.toml` (already present in the lockfile at 0.9.0; the lock
+  diff only adds it to `fenovia`'s dependency list) to map Servo
+  `Destination` variants to filter resource types.
+- **Broader interception coverage** (`main.rs`):
+  - `WebViewDelegate::load_web_resource` now routes through
+    `handle_web_resource("webview", load)`; a new `GlobalDelegate`
+    implements `ServoDelegate::load_web_resource` → `"global"` and is
+    installed with `servo.set_delegate(...)`. `load_web_resource` covers
+    main documents, iframes, scripts/workers, styles, images, fonts, media,
+    XHR/fetch, EventSource/WebSocket handshakes, prefetch/favicon, and
+    redirect re-fetch. `ServoDelegate` covers requests with no WebView
+    target (beacons, CSP reports, service-worker-originated loads) but has
+    no first-party attribution or WebView handle.
+  - New `WebViewDelegate::request_navigation` checks the filter for
+    script/iframe navigations and calls `request.deny()` on a match with
+    source `"navigation"`; non-matching requests drop and are allowed.
+    Embedder `WebView::load` bypasses this hook but is still caught by
+    `load_web_resource`.
+  - `Destination` mapping: `Document`→Document; `Frame`/`IFrame`→
+    Subdocument; `Script`/`Worker`/`SharedWorker`/`ServiceWorker`/
+    `AudioWorklet`/`PaintWorklet`→Script; `Style`/`Xslt`→Stylesheet;
+    `Image`→Image; `Font`→Font; `Audio`/`Video`/`Track`→Media;
+    `Report`→Ping; `None` + `Upgrade: websocket` header→WebSocket; other
+    `None` (fetch/XHR/EventSource/beacon)→XmlHttpRequest;
+    `Embed`/`Object`/`Manifest`/`Json`/`Text`/`WebIdentity`→Other.
+- **Explicit cancellation**: matching requests are cancelled with
+  `load.intercept(WebResourceResponse::new(url)).cancel()` (network error /
+  `Load cancelled`), not answered with an empty 200. Main-frame embedder
+  loads are filtered too (cancelled; the title falls back to the host).
+- **Opt-in block logging**: `FENOVIA_SHIELD_LOG` (truthy; same parsing as
+  `FENOVIA_STILL`, unset = silent) prints
+  `[fenovia] shield block source=<webview|global|navigation> host=<host>
+  type=<Debug> rule=<raw rule>` to stderr.
+- **Cookie hardening** (`COOKIE_SHIELD_SCRIPT`): the `UserScript` now first
+  tries to expire existing readable `document.cookie` names for path `/`
+  and the current directory, then overrides the `document.cookie` getter
+  to `''` and the setter to a no-op (all inside `try/catch`). When the
+  cookie shield transitions from off to on (startup with it enabled or a
+  toggle off→on in the shield popup), `apply_shield` also calls
+  `servo.site_data_manager().clear_cookies(None)` (clearing public and
+  private cookie jars) before adding the script. Disabling removes the
+  script; toggling trackers or HTTPS while cookies stay enabled does not
+  clear the jar again. The script applies to new/reloaded documents; no
+  automatic reload of existing documents.
+
+### Changed
+
+- `url_util.rs` no longer owns `TRACKER_HOSTS`/`is_tracker_host` (its
+  tracker test was removed; url_util tests 13→12); filter matching lives in
+  `filters.rs`. The shield counter still increments once per matching
+  interception callback and the shield popup footer text
+  (`"{n} tracker requests blocked"`, shown only when `n > 0`, session-only)
+  and popup markup are unchanged.
+- No UI/design changes, no persisted-state schema changes, and no changes
+  to P0.1/P0.2 throttling, liquid scissoring, or pacing behavior.
+
+### Verification
+
+- Build/tests: `cargo check --offline --locked --all-targets` 0 warnings;
+  `cargo test --offline --locked` **58 passed** (filters 17, url_util 12,
+  downloads 10, shortcuts 11, storage 8); `cargo build --release --offline
+  --locked` clean and up to date.
+- **Fixture measurements** (fixed local proxy/CONNECT+CA fixture, no
+  external network; 4-rule user list including a beacon rule for the final
+  build; the baseline ignores user lists, so the same 5-rule fixture is
+  used either way):
+  - **Distinct fixture resources blocked (server-confirmed absent)**:
+    baseline **5** → after **14** (+9, +180%). Blocked after: old 5 + new
+    curated 6 + user-list 2 (`userblock.test`,
+    `allow-me.test/blocked.js`) + beacon 1 (`beacon-tracker.test` via
+    `GlobalDelegate`). Still reached the server as intended: the user-list
+    exception `allow-me.test/ok.js`, allowed controls
+    `page.test/app.js` and `not-a-tracker.test/ok.png`, and the redirect
+    initial request `/redir-pixel`. The redirect target
+    `ct.pinterest.com/redirected.png` still leaked (see Limitations), so
+    14 of the 15 expected distinct resources were blocked.
+  - **Interception/callback log**: with `FENOVIA_SHIELD_LOG=1` the final
+    build printed **26** `[fenovia] shield block` lines = 25 `webview` + 1
+    `global` (21 Script + 4 Image + 1 XmlHttpRequest). These correspond to
+    the 14 distinct blocked resources with duplicated prefetch callbacks: 12
+    direct resources fire twice after the first `</script>` (the first
+    Google Analytics script fires once), plus the single beacon callback.
+    The counter intentionally counts per callback (baseline-equivalent
+    semantics; the old 5 would have produced 9 events, inferred from the
+    same path rather than logged), so the popup counter is not claimed to
+    show 15.
+  - **Navigation**: baseline `nav.html` script-navigated to
+    `adform.net/landing.html` (title `Ad Landing — Fenovia`, server saw the
+    landing request). After: title remains `Nav Fixture — Fenovia`, the
+    server sees only page/favicon, and the log shows
+    `source=navigation host=adform.net type=Document rule=||adform.net^`.
+    Direct main-frame load of `http://adform.net/landing.html`: baseline
+    loaded it; after, the server received 0 requests, the title stayed
+    `adform.net — Fenovia`, and the log showed `source=webview`.
+  - **Cookies**: baseline `/cookies.html` (Set-Cookie
+    `netcookie=1; Path=/; Max-Age=3600`, JS trying `jscookie=1`, then
+    `/cookie-check.png`) sent `Cookie: netcookie=1` (no jscookie). After:
+    `/cookie-check.png` sends **no Cookie header** — the enhanced script
+    cleared the readable Set-Cookie at document start and jscookie was
+    never set. A supplemental `Set-Cookie: onlyhttp=1; HttpOnly` fixture
+    still sent `Cookie: onlyhttp=1` to `/cookie-check.png` (engine
+    limitation). `clear_cookies(None)` on startup/toggle is implemented but
+    not externally observable here because the jar is in-memory; no
+    broader claim is made.
+  - **Smoke/design** (fresh config, 1280×800, Xvfb/llvmpipe): newtab,
+    settings, and web captures exited 0 with empty app logs; Settings and
+    Web had AE=0 and identical sha256 against baseline
+    (`34c26fde…58aefc` and `75fb9640…5f902`); NewTab differed only in the
+    clock/date rect (1078 changed pixels, bbox x564–732 y455–467), so all
+    liquid/UI pixels are identical. The manual Xvfb/xdotool interaction
+    pass passed both scenarios with empty logs (search engine Google,
+    restore-tabs false, History title/session, tab-switch titles).
+
+### Limitations and upstream notes
+
+- **Servo 0.9 cookie API (audited)**: there is no public HTTP
+  Cookie/Set-Cookie policy or hook, no third-party cookie preference, and
+  no response interception; `document.cookie` writes go to the engine jar
+  with `NonHTTP`. `Servo::site_data_manager()` exposes
+  `clear_cookies(None)` (clears public+private jars),
+  `clear_session_cookies`, `clear_site_data`, `cookies_for_url*`, and
+  `set_cookie_for_url`; `UserContentManager` provides `UserScript`; the
+  only cookie pref is `dom_cookiestore_enabled`, with no cookie-blocking
+  pref. True per-request HTTP cookie blocking is impossible without
+  patching Servo. Consequently HttpOnly cookies are unaffected, cookies set
+  by XHR/Set-Cookie after the document script ran are not cleared, and the
+  script only affects new/reloaded documents (existing documents need a
+  reload). The jar is in-memory in this app; cross-process jar persistence
+  was not observed (restart probe sent no Cookie).
+- **Redirect URL bug in Servo 0.9**: `http_redirect_fetch` re-enters
+  `main_fetch` and the interceptor is called, but Servo 0.9 builds
+  `WebResourceRequest.url` from `Request::url()`
+  (`servo-net-traits/request.rs:939-941`, `url_list.first()`), not
+  `current_url()`. For a followed redirect the callback reports the
+  **original** URL with `is_redirect=true`, not the redirect target, so
+  filter rules cannot match redirect targets with the embedded API (only a
+  blunt `is_redirect` block-all); the fixture redirect target leaked. This
+  needs an upstream patch to use `request.current_url()` in
+  `request_interceptor.rs:35`.
+- **Prefetch duplication**: parser speculative prefetch
+  (`servoparser/prefetch.rs`, enabled after the first `</script>` end tag)
+  issues a full fetch through the same interceptor, then the real element
+  fetch issues a second; both are genuine fetches and both must be blocked
+  (otherwise the speculative fetch leaks). No request id or initiator is
+  exposed to dedupe them. A `google-analytics`-style first script before
+  the first `</script>` gets one callback; later resources get two. The
+  shield counter intentionally keeps per-callback increment semantics (no
+  dedupe); duplicate callbacks are not duplicate notifications for one
+  fetch.
+- **Other engine limits**: the callback exposes no request body, initiator,
+  or request id, and there is no request modification forwarded to the
+  network. `load_web_resource` cancellation can emit Servo script-crate
+  `ERROR` lines for cancelled classic scripts (stderr) and page console
+  errors. There is no Public Suffix List, regex/cosmetic rules are skipped,
+  list edits require a restart, WebSocket filtering covers only the
+  handshake, service-worker-originated loads have no first-party
+  attribution (and service workers are disabled by default), and downloads
+  bypass the filters.
+
 ## 1.1.1 — 2026-12-24 (background throttling & liquid cost)
 
 Patch release on top of the already-pushed 1.1.0: adds P0.1 background

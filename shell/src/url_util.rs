@@ -34,65 +34,6 @@ const DOWNLOAD_EXTENSIONS: &[&str] = &[
     ".m4a", ".m4v",
 ];
 
-const TRACKER_HOSTS: &[&str] = &[
-    "google-analytics.com",
-    "googletagmanager.com",
-    "doubleclick.net",
-    "googlesyndication.com",
-    "googleadservices.com",
-    "facebook.net",
-    "connect.facebook.net",
-    "analytics.twitter.com",
-    "ads-twitter.com",
-    "hotjar.com",
-    "clarity.ms",
-    "mixpanel.com",
-    "segment.io",
-    "segment.com",
-    "amplitude.com",
-    "fullstory.com",
-    "mouseflow.com",
-    "crazyegg.com",
-    "optimizely.com",
-    "quantserve.com",
-    "scorecardresearch.com",
-    "adnxs.com",
-    "criteo.com",
-    "taboola.com",
-    "outbrain.com",
-    "amazon-adsystem.com",
-    "adsrvr.org",
-    "pubmatic.com",
-    "rubiconproject.com",
-    "openx.net",
-    "smartadserver.com",
-    "teads.tv",
-    "yieldmo.com",
-    "matomo.cloud",
-    "plausible.io",
-    "newrelic.com",
-    "nr-data.net",
-    "sentry.io",
-    "bugsnag.com",
-    "logrocket.com",
-    "heap.io",
-    "kissmetrics.com",
-    "ads.pinterest.com",
-    "analytics.tiktok.com",
-    "snap.licdn.com",
-    "px.ads.linkedin.com",
-    "static.ads-twitter.com",
-    "analytics.yahoo.com",
-    "ads.yahoo.com",
-    "mc.yandex.ru",
-    "metrika.yandex.ru",
-    "cloudflareinsights.com",
-    "cdn.mxpnl.com",
-    "js.hs-scripts.com",
-    "hs-analytics.net",
-    "ads.linkedin.com",
-];
-
 /// Returns the canonical display label for a search engine, defaulting to `"DuckDuckGo"`.
 pub fn search_engine_label(engine: &str) -> &'static str {
     for &label in SEARCH_ENGINES {
@@ -217,18 +158,6 @@ pub fn is_download_url(url: &str) -> bool {
         segment.ends_with(*extension)
             && segment.len() > extension.len()
             && !segment[..segment.len() - extension.len()].is_empty()
-    })
-}
-
-/// Returns whether a host is a known tracker or a subdomain of one.
-pub fn is_tracker_host(host: &str) -> bool {
-    let lowered = host.to_ascii_lowercase();
-    let host = lowered.as_str();
-    TRACKER_HOSTS.iter().any(|tracker| {
-        host == *tracker
-            || (host.len() > tracker.len()
-                && host.ends_with(*tracker)
-                && host.as_bytes()[host.len() - tracker.len() - 1] == b'.')
     })
 }
 
@@ -701,18 +630,6 @@ mod tests {
         assert_eq!(percent_decode("caf%C3%A9.txt"), "café.txt");
         assert_eq!(percent_decode("100%.txt"), "100%.txt");
         assert_eq!(percent_decode("%2E%2E%2Fetc"), "../etc");
-    }
-
-    #[test]
-    fn tracker_host_matching_is_exact_or_subdomain() {
-        assert!(is_tracker_host("google-analytics.com"));
-        assert!(is_tracker_host("www.google-analytics.com"));
-        assert!(is_tracker_host("WWW.GOOGLE-ANALYTICS.COM"));
-        assert!(is_tracker_host("analytics.tiktok.com"));
-        assert!(is_tracker_host("x.ads.pinterest.com"));
-        assert!(!is_tracker_host("notdoubleclick.net"));
-        assert!(!is_tracker_host("evilgoogle-analytics.com"));
-        assert!(!is_tracker_host("example.com"));
     }
 
     #[test]

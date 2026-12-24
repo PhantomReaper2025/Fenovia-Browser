@@ -1,13 +1,15 @@
 # Fenovia upgrades and roadmap
 
-Status for release **1.1.1** (2026-12-24). P0.1 (background WebView
+Status for release **1.2.0** (2026-12-24). P0.1 (background WebView
 throttling) and P0.2 (liquid background cost) are implemented in 1.1.1
-with the residual limits noted under each item. All other items below are
-**not yet fully implemented**. This is a prioritized engineering roadmap, not a feature
-claim. Items are ordered P0 (do first) through P3 (longer term); each lists
-the problem, a proposed design, likely files, risk/effort, and expected
-impact. Designs are proposals and must be checked against the Servo 0.9
-API actually available at implementation time.
+(and unchanged in 1.2.0). P0.3 (request filters, user lists, cookie
+hardening) is implemented in 1.2.0 in the engine-limited form described
+below. All other items below are **not yet fully implemented**. This is a
+prioritized engineering roadmap, not a feature claim. Items are ordered P0
+(do first) through P3 (longer term); each lists the problem, a proposed
+design, likely files, risk/effort, and expected impact. Designs are
+proposals and must be checked against the Servo 0.9 API actually available
+at implementation time.
 
 Current architecture and exact behavior are documented in
 [ARCHITECTURE.md](ARCHITECTURE.md); released changes are in
@@ -133,32 +135,117 @@ Current architecture and exact behavior are documented in
 
 ### P0.3 Network-level cookie blocking and broader tracker/adblock lists
 
-- **Status:** Not yet implemented.
-- **Problem:** Cookie blocking is a `document.cookie` UserScript: it does
-  not block HTTP `Set-Cookie`, does not clean existing cookies, and only
-  affects documents created while enabled. Tracker blocking is a static
-  host/suffix list in `url_util.rs`, applies only to non-main-frame
-  `load_web_resource` calls, misses service workers and other non-WebView
-  loads, and returns an empty 200 that some pages may misinterpret. Users
-  cannot add/update filter lists.
-- **Proposed design:** Move cookie policy to Servo's network/cookie layer
-  if the embedded API exposes a cookie policy or storage access hook;
+- **Status:** Implemented in 1.2.0 (partial — engine-limited).
+- **Implemented in 1.2.0:** New `shell/src/filters.rs` (17 unit tests)
+  with a curated bundled list of 90 unique domains (all 56 prior tracker
+  hosts plus 34 curated ad/analytics/social-pixel domains including
+  `adform.net`, `adsafeprotected.com`, `bat.bing.com`, `ct.pinterest.com`,
+  `tr.snapchat.com`, `cdn.branch.io`), an ABP/uBO-compatible rule subset
+  (comments, hosts-file conversion, `||`/`^`/`*`/`|` anchors, literal
+  substrings, DP matcher without regex, resource-type and third/first-party
+  options, `domain=` include/exclude, `@@` exceptions, skipped/counted
+  regex and cosmetic rules), and a user list loaded from
+  `$XDG_CONFIG_HOME/fenovia/filters.txt` (fallback
+  `$HOME/.config/fenovia/filters.txt`; missing silent, read errors/skipped
+  rules logged once, edits need a restart). Requests are filtered in
+  `WebViewDelegate::load_web_resource` (source `"webview"`; documents,
+  frames, scripts/workers, styles, images, fonts, media, XHR/fetch, WS
+  handshakes, prefetch/favicon, redirect re-fetch),
+  `GlobalDelegate`/`ServoDelegate::load_web_resource` (source `"global"`;
+  beacons, CSP reports, service-worker-originated loads without WebView
+  attribution), and `WebViewDelegate::request_navigation` (source
+  `"navigation"`; script/iframe navigations are `deny()`ed). Matches are
+  cancelled via `load.intercept(WebResourceResponse::new(url)).cancel()`
+  (network error / `Load cancelled`, not empty 200); `url_util.rs` tracker
+  hosts were removed; `content-security-policy = "0.9"` is a direct dep for
+  `Destination` mapping. Blocked requests log only with
+  `FENOVIA_SHIELD_LOG` truthy (`[fenovia] shield block source=... host=...
+  type=... rule=...`); the session counter increments per matching callback.
+  Cookie hardening rewrites `COOKIE_SHIELD_SCRIPT` to expire existing
+  readable `document.cookie` names for `/` and the current directory before
+  overriding the getter/setter, and `apply_shield` calls
+  `servo.site_data_manager().clear_cookies(None)` (public+private jars)
+  when the cookie shield transitions off→on (startup or toggle), then adds
+  the `UserScript`; disabling removes it.
+- **Evidence (1.2.0):** Fixed local proxy/CONNECT+CA fixture (no external
+  network, 4-rule user list including a beacon rule): distinct
+  server-confirmed blocked resources **5 → 14** (+9, +180%): old 5 + new
+  curated 6 + user-list 2 (`userblock.test`, `allow-me.test/blocked.js`) +
+  beacon 1 (`beacon-tracker.test`). Exception `allow-me.test/ok.js`,
+  allowed controls `page.test/app.js`, `not-a-tracker.test/ok.png`, and
+  redirect initial `/redir-pixel` reached the server. The redirect target
+  `ct.pinterest.com/redirected.png` **still leaked** (see below). With
+  `FENOVIA_SHIELD_LOG=1` there were **26** callback log lines = 25
+  `webview` + 1 `global` (21 Script + 4 Image + 1 XmlHttpRequest) for the
+  14 distinct blocked resources due to parser-prefetch duplication (first
+  GA script single, 12 later resources ×2, beacon ×1); the counter counts
+  per callback (old-5 baseline equivalent inferred as 9, not logged) and is
+  not claimed to read 15. Script navigation to `adform.net/landing.html`
+  was denied (`source=navigation`, title stayed `Nav Fixture — Fenovia`);
+  direct main-frame `adform.net/landing.html` was cancelled (`source=webview`,
+  server 0 requests, title `adform.net — Fenovia`). Cookies: baseline
+  `/cookie-check.png` sent `Cookie: netcookie=1`; after, no Cookie header
+  (readable Set-Cookie cleared at document start, jscookie never set);
+  supplemental `HttpOnly` cookie `onlyhttp=1` still sent. Settings/Web
+  smoke captures AE=0 with identical sha256 to baseline; NewTab differs
+  only in the clock/date rect; interaction pass clean; 58 unit tests
+  passed, 0 warnings.
+- **What remains / residual limitations:** Servo 0.9 exposes no public HTTP
+  Cookie/Set-Cookie policy/hook, no third-party cookie preference, and no
+  response interception; `document.cookie` uses the engine jar with
+  `NonHTTP`, and the only cookie pref is `dom_cookiestore_enabled`. True
+  per-request HTTP cookie blocking requires patching Servo. So HttpOnly
+  cookies persist, XHR/Set-Cookie cookies after the document script ran are
+  not cleared, existing documents need reload, and `clear_cookies(None)` is
+  only observable via the in-memory jar (cross-process persistence not
+  observed). Redirect target URLs cannot be matched: Servo 0.9's
+  `http_redirect_fetch` re-enters `main_fetch` and invokes the interceptor
+  but builds `WebResourceRequest.url` from `Request::url()`
+  (`servo-net-traits/request.rs:939-941`, `url_list.first()`) instead of
+  `current_url()`, so a followed redirect callback reports the original URL
+  with `is_redirect=true`; **upstream patch suggestion:** use
+  `request.current_url()` in `request_interceptor.rs:35` (or expose the
+  redirect target through the embed API), which would let rules match
+  redirect targets instead of only a blunt `is_redirect` block-all.
+  Parser speculative prefetch (`servoparser/prefetch.rs`, after the first
+  `</script>`) causes duplicate interception callbacks for the same
+  resource with no request id/initiator to dedupe, so the counter remains
+  per-callback. Also: no Public Suffix List, regex/cosmetic rules skipped,
+  list edits require restart, WebSocket filtering covers only the
+  handshake, downloads bypass filters, service-worker loads (disabled by
+  default) have no first-party attribution, no request body/initiator/
+  request id or request modification, and cancelling classic scripts can
+  emit Servo engine/console errors.
+- **Problem (pre-1.2.0):** Cookie blocking was a `document.cookie`
+  UserScript that did not clear existing cookies or block HTTP `Set-Cookie`,
+  and only affected documents created while enabled. Tracker blocking was a
+  static host/suffix list in `url_util.rs` applied only to non-main-frame
+  `load_web_resource` calls, missed service workers and other non-WebView
+  loads, and returned an empty 200 that some pages may misinterpret. Users
+  could not add/update filter lists.
+- **Original proposed design:** Move cookie policy to Servo's network/cookie
+  layer if the embedded API exposes a cookie policy or storage access hook;
   otherwise extend the content-manager script to clear readable cookies
   and document the limitation. Add a dedicated filter module evaluating
   domain/URL patterns (ABP/uBO-compatible subset with allow/block,
   third-party, resource-type matching) on every request path available in
-  Servo, including main-frame/redirect decisions where supported; bundle a
-  curated offline list and support a user list file; decide explicit
-  block semantics (abort vs synthetic response) and keep a counter with
-  per-site diagnostics. Add unit tests for parser/matcher.
-- **Files:** `shell/src/main.rs` (`Delegate::load_web_resource`,
-  `apply_shield`), `shell/src/url_util.rs` (move/keep built-in list),
-  proposed `shell/src/filters.rs`, `shell/Cargo.toml` if a filter/matcher
-  crate is used, `docs/ARCHITECTURE.md`.
+  Servo, bundle a curated offline list and support a user list file; decide
+  explicit block semantics and keep a counter with per-site diagnostics.
+  Add unit tests for parser/matcher.
+- **Files (implemented):** `shell/src/filters.rs` (new),
+  `shell/src/main.rs` (`AppState.filters`, `COOKIE_SHIELD_SCRIPT`,
+  `apply_shield`, `handle_web_resource`, `GlobalDelegate`,
+  `WebViewDelegate::load_web_resource`/`request_navigation`,
+  `record_filter_block`, `resource_type_for`), `shell/src/url_util.rs`
+  (removed tracker hosts), `shell/Cargo.toml`/`shell/Cargo.lock`
+  (`content-security-policy = "0.9"` direct dep), plus docs (`README.md`,
+  `docs/ARCHITECTURE.md`, `CHANGELOG.md`). No UI/design or persisted-schema
+  changes.
 - **Risk / effort:** High (L): depends on Servo 0.9 cookie/network hooks;
   false positives can break sites; parsing/filter performance matters.
 - **Expected impact:** High: real privacy protection for cookies and
-  trackers across all supported loads; user-extensible blocking.
+  trackers across all supported loads; user-extensible blocking. Residual
+  gaps are narrowed to the engine limitations above.
 
 ### P0.4 HTTPS-first for all navigations with fallback
 
@@ -216,9 +303,9 @@ Current architecture and exact behavior are documented in
   screenshot, and prints any non-empty stderr log; it was run manually for
   `docs/native-1.1.0-newtab.png` and `docs/native-1.1.0-settings.png`
   (filenames retain the 1.1.0 layout capture; the design is unchanged in
-  1.1.1). CI automation, screenshot assertions, and interaction assertions
+  1.1.1 and 1.2.0). CI automation, screenshot assertions, and interaction assertions
   (clicking shortcuts/typing) are not implemented.
-- **Problem:** The 42 unit tests and the smoke helper are only run
+- **Problem:** The 58 unit tests and the smoke helper are only run
   manually; there is no enforced formatting, linting, build, or CI smoke
   job. The helper checks only that a window appears, a screenshot is
   captured, and stderr is inspected — it has no pass/fail image comparison

@@ -13,10 +13,13 @@ Phantom's liquid-glass interface.
 The name: *fenestra* (window) + *via* (way). Verdvia is the system.
 Fenovia is its window.
 
-Release **1.1.1** (2026-12-24), a patch on 1.1.0 adding background
-WebView throttling/frame coalescing and lower liquid-background cost with
-`FENOVIA_STATS` diagnostics and no UI/design changes. See
-[CHANGELOG.md](CHANGELOG.md) for what changed and
+Release **1.2.0** (2026-12-24), adding P0.3: a request filter engine with
+a curated 90-domain offline list and an optional user list file, broader
+network/navigation/global request coverage with explicit cancellation,
+opt-in shield diagnostics, and hardened cookie shielding with cookie-jar
+clearing on enable. There are no UI or design changes; the 1.1.1
+background throttling/lower liquid cost work and P0.1/P0.2 behavior are
+unchanged. See [CHANGELOG.md](CHANGELOG.md) for what changed and
 [docs/UPGRADES.md](docs/UPGRADES.md) for the honest, prioritized roadmap.
 The Resident panel and dial UI from 1.0.0 were removed in 1.0.1; this
 repository ships the browser shell and the persisted records intended for
@@ -24,8 +27,8 @@ later Verdvia integration.
 
 ![Fenovia new tab, native](docs/native-newtab.png)
 
-![Fenovia new tab, headless Xvfb capture (1.1.0 layout)](docs/native-1.1.0-newtab.png)
-![Fenovia settings, headless Xvfb capture (1.1.0 layout)](docs/native-1.1.0-settings.png)
+![Fenovia new tab, headless Xvfb capture (1.1.0 layout; UI unchanged in 1.2.0)](docs/native-1.1.0-newtab.png)
+![Fenovia settings, headless Xvfb capture (1.1.0 layout; UI unchanged in 1.2.0)](docs/native-1.1.0-settings.png)
 
 ## Engine
 
@@ -55,11 +58,15 @@ MPL-2.0; Fenovia's own code is MIT. See [NOTICE.md](NOTICE.md) and
   Ctrl+=/Ctrl++, Ctrl+-, and Ctrl+0 reset.
 - **Find bar**: `window.find` on web pages (next/previous), substring count
   on internal pages, F3/Shift+F3.
-- **Privacy shield**: tracker subresource requests intercepted, page cookie
-  writes shadowed with a `UserScript`, and non-local HTTP upgraded to HTTPS
-  on in-window navigation. The shield popup footer shows the session's
-  blocked tracker request count only when the count is greater than zero.
-  Details and limits below.
+- **Privacy shield**: request filters match bundled and user-supplied
+  domain/URL rules across WebView loads, global loads (beacons/CSP/service
+  workers) and script/iframe navigations, cancelling matched requests;
+  cookie shielding expires readable cookies and shadows
+  `document.cookie` with jar clearing when enabled; non-local HTTP is
+  upgraded to HTTPS on in-window navigation. The shield popup footer shows
+  the session's blocked callback count only when it is greater than zero,
+  and `FENOVIA_SHIELD_LOG=1` logs block details. Syntax, coverage, and
+  engine limits below.
 - **Downloads**: background-threaded downloads to `~/Downloads` with
   progress bytes, cancel/remove, interrupted-record recovery, atomic
   `.part` rename, timeouts, a browser-like user agent, filename
@@ -96,11 +103,19 @@ Fenovia does not claim these; they are tracked in
   pages (only web pages are scissored to the top chrome band), and
   hardware GPU/battery costs have not been measured (measurements are
   software GL under Xvfb on a shared host).
-- Cookie blocking is JavaScript-level `document.cookie` shadowing, not
-  network `Set-Cookie` filtering, and only affects documents created while
-  enabled.
-- Tracker blocking uses a static host list, misses non-WebView loads/service
-  workers, and answers intercepted requests with an empty 200.
+- Cookie shielding is JavaScript plus cookie-jar clearing when enabled, not
+  network `Set-Cookie` filtering: Servo 0.9 exposes no HTTP cookie policy
+  hook, so HttpOnly cookies persist, cookies set by XHR/Set-Cookie after the
+  document script runs are not cleared, and existing documents need reload.
+- Request filtering uses Servo 0.9's delegation hooks: redirect target URLs
+  cannot be matched (the callback reports the original URL with
+  `is_redirect=true`), parser speculative prefetch produces duplicate
+  per-callback counts, there is no Public Suffix List, regex/cosmetic rules
+  are skipped, list edits need a restart, WebSocket filtering covers only
+  the handshake, downloads bypass filters, service-worker-originated loads
+  have no first-party attribution, and cancellation can emit script
+  console/engine errors. There is no request body/initiator/request id or
+  request modification.
 - HTTPS upgrade is applied only in the in-window navigation path for
   non-local hosts; it is not applied to CLI startup URLs, in-page links,
   redirects, or restored HTTP tabs, and there is no HTTPS→HTTP fallback.
@@ -196,6 +211,11 @@ fenovia [-h|--help] [-V|--version] [--new-tab] [URL ...]
   frames_painted=... frames_ready_active=... frames_ready_ignored=...`
   to stderr every 5 seconds; truthy parsing matches `FENOVIA_STILL`, and
   it is silent when unset.
+- `FENOVIA_SHIELD_LOG=1` prints one
+  `[fenovia] shield block source=<webview|global|navigation> host=<host>
+  type=<Debug type> rule=<raw rule>` line per matching interception
+  callback; truthy parsing matches `FENOVIA_STILL`, and it is silent when
+  unset.
 
 ## Keyboard shortcuts
 
@@ -240,16 +260,69 @@ page cookies, and Upgrade to HTTPS; all toggles persist.
 
 ## Privacy shield — behavior and limits
 
-- **Block trackers** intercepts non-main-frame requests whose host matches
-  the static tracker-host list (`is_tracker_host`: exact host or subdomain),
-  answers with an empty 200 response, and increments an in-memory session
-  counter shown in the shield popup. It does not cover non-WebView loads or
-  service workers, does not provide filter-list subscriptions, and the
-  counter resets when Fenovia restarts.
-- **Block page cookies** adds a `UserScript` that redefines
-  `document.cookie` to an empty getter and no-op setter. It is JavaScript
-  only, not network-level `Set-Cookie` blocking, and applies only to
-  documents created while enabled; reload existing pages to apply it.
+- **Block trackers** uses the request filter engine (`shell/src/filters.rs`)
+  with a bundled curated offline list of 90 unique domains (the 56 previous
+  tracker hosts plus 34 ad/analytics/social-pixel domains such as
+  `adform.net`, `adsafeprotected.com`, `bat.bing.com`, `ct.pinterest.com`,
+  `tr.snapchat.com`, and `cdn.branch.io`). It evaluates every request
+  reachable through `WebViewDelegate::load_web_resource` (main documents,
+  iframes, scripts/workers, styles, images, fonts, media, XHR/fetch,
+  EventSource/WebSocket handshakes, prefetch/favicon, redirect re-fetch),
+  `ServoDelegate::load_web_resource` via `GlobalDelegate` (beacons, CSP
+  reports, service-worker-originated loads with no WebView attribution),
+  and `WebViewDelegate::request_navigation` (script/iframe navigations,
+  denied before commit). Matching requests are **cancelled**
+  (`load.intercept(WebResourceResponse::new(url)).cancel()`, a network
+  error / `Load cancelled`), not answered with an empty 200. Main-frame
+  embedder loads are also cancelled on a match (title falls back to the
+  host). The session-only counter increments once per matching callback
+  (the footer text and popup are unchanged) and resets on restart;
+  `FENOVIA_SHIELD_LOG=1` logs each block. List changes require a restart.
+- **User list**: put rules in `$XDG_CONFIG_HOME/fenovia/filters.txt`
+  (fallback `$HOME/.config/fenovia/filters.txt`, the same directory as
+  `state.json`). Supported ABP/uBO subset: `!`/`#` comments, hosts-file
+  lines (`0.0.0.0`/`127.0.0.1`/`:: domain` → `||domain^`), `||` domain
+  anchors at hostname label boundaries, `^` separator, `*` wildcard,
+  leading/trailing single `|` anchors, literal substrings, case-insensitive
+  matching on the canonical URL minus fragment, and options after the last
+  `$` for resource types (`document`, `subdocument`/`frame`, `script`,
+  `stylesheet`/`css`, `image`, `font`, `xmlhttprequest`/`xhr`, `websocket`,
+  `media`, `ping`, `other`, and `~type`), party
+  (`third-party`/`3p`, `~third-party`/`~3p`, `first-party`/`1p`,
+  `~first-party`/`~1p`), and `domain=a|b|~c` include/exclude rules.
+  Unknown/empty options skip the whole rule; regex (`/.../`) and cosmetic
+  rules (`##`/`#@#`/`#?#`/`#$#`/`#%#`) are skipped and counted; `@@` exceptions
+  override blocks. A missing file is silent; read errors and skipped user
+  rules log once as `[fenovia] filters: ...`; a valid file is silent.
+  There is no Public Suffix List (same-site is label-boundary suffix/
+  equality, IPs equal-only) and no filter auto-update.
+- **Filter limitations (Servo 0.9)**: redirect target URLs cannot be
+  matched — the redirect fetch re-enters the interceptor but Servo 0.9
+  reports the original URL with `is_redirect=true` (fixture redirect target
+  leaked; needs an upstream fix to use `request.current_url()`). Parser
+  speculative prefetch re-fetches resources after the first `</script>`
+  through the same interceptor, so one resource can generate two block
+  callbacks and the counter intentionally counts both (the speculative
+  fetch must also be blocked); a first script before the first `</script>`
+  gets one callback. Downloads bypass filters, service-worker-originated
+  loads lack first-party attribution, WebSocket filtering covers only the
+  handshake, and there is no request body/initiator/request id or request
+  modification. Cancelling classic scripts can emit Servo script-crate
+  `ERROR` lines on stderr and page console errors.
+- **Block page cookies** combines a `UserContentManager` `UserScript` with
+  jar clearing. When the shield transitions off→on (startup with it enabled
+  or a toggle), `apply_shield` calls
+  `servo.site_data_manager().clear_cookies(None)` (clearing public and
+  private jars) and adds `COOKIE_SHIELD_SCRIPT`. The script expires existing
+  readable `document.cookie` names for path `/` and the current directory,
+  then overrides `document.cookie` to return `''` and ignore writes;
+  disabling removes it. It applies to new/reloaded documents (no automatic
+  reload). This is not an HTTP `Set-Cookie` hook: Servo 0.9 exposes no
+  public HTTP cookie policy/response interception or third-party cookie
+  preference (`document.cookie` uses the engine jar with `NonHTTP`), so
+  HttpOnly cookies persist and cookies set by XHR/Set-Cookie after the
+  document script ran are not cleared. The jar is in-memory for this app;
+  cross-process jar persistence was not observed.
 - **Upgrade to HTTPS** rewrites `http` to `https` for non-local hosts in the
   in-window navigation path (`navigate_active`), skipping localhost,
   loopback/private IPv4, `::1`, `.local`, and `.localhost`. It is not a
@@ -266,7 +339,9 @@ page cookies, and Upgrade to HTTPS; all toggles persist.
   `XDG_CONFIG_HOME` is non-empty; otherwise
   `<home>/.config/fenovia/state.json`, where `<home>` is `$HOME` if set and
   non-empty, then `$USERPROFILE` (falling back to
-  `./.config/fenovia/state.json` if neither is set).
+  `./.config/fenovia/state.json` if neither is set). The optional filter
+  list is read-only at startup from the same directory as `state.json`:
+  `$XDG_CONFIG_HOME/fenovia/filters.txt` (or the fallback directory).
 - Downloads directory: `<home>/Downloads` using the same `$HOME` then
   `$USERPROFILE` home resolution (falls back to the current directory when
   no home is available). Removing a record in the UI does not delete the
@@ -291,16 +366,17 @@ page cookies, and Upgrade to HTTPS; all toggles persist.
 
 | Path | Purpose |
 |---|---|
-| `shell/src/main.rs` | Window/event loop, app state, commands, Servo delegate, background WebView visibility/focus throttling, frame-ready filtering, `FENOVIA_STATS`, chrome and internal-page drawing, input/focus/IME routing, CLI |
+| `shell/src/main.rs` | Window/event loop, app state, commands, Servo delegates (WebView + global), filter/cookie-shield integration, background WebView visibility/focus throttling, frame-ready filtering, `FENOVIA_STATS`/`FENOVIA_SHIELD_LOG`, chrome and internal-page drawing, input/focus/IME routing, CLI |
 | `shell/src/liquid.rs` | GLSL liquid background ported from the design via glow `PaintCallback`, with visible-rect scissor clipping |
 | `shell/src/theme.rs` | Dark/light tokens, Outfit loading, painting helpers, logo/favicon/chrome primitives |
 | `shell/src/icons.rs` | Chrome icons traced from `ui/index.html` SVG paths |
 | `shell/src/keyutils.rs` | winit→keyboard-types conversion, adapted from Servoshell (MPL-2.0) |
 | `shell/src/storage.rs` | Config/downloads paths, atomic JSON persistence, corrupt backup |
-| `shell/src/url_util.rs` | Address normalization, five search engines, tracker hosts, download-URL detection, filename sanitization/percent-decoding |
+| `shell/src/url_util.rs` | Address normalization, five search engines, download-URL detection, filename sanitization/percent-decoding |
+| `shell/src/filters.rs` | Request filter engine: 90-domain bundled list, ABP/uBO subset parser/matcher, options/exceptions, user `filters.txt` loader, stats |
 | `shell/src/downloads.rs` | Threaded download manager, cancellation, progress, unique `.part` files, record recovery |
 | `shell/src/shortcuts.rs` | Pure keyboard shortcut mapping and repeatability |
-| `shell/Cargo.toml` | Crate metadata, version 1.1.1, dependencies |
+| `shell/Cargo.toml` | Crate metadata, version 1.2.0, dependencies (`content-security-policy = "0.9"` for filter destination mapping) |
 | `flake.nix` | Nix package and dev shell for Verdvia/NixOS |
 | `packaging/` | Desktop entry, icon, `install.sh` |
 | `scripts/fetch-servo.sh` | Legacy pinned Servo binary fetch from the pre-native shell |
@@ -316,8 +392,38 @@ page cookies, and Upgrade to HTTPS; all toggles persist.
 cd shell && cargo test --offline
 ```
 
-There are 42 unit tests: 13 in `url_util.rs`, 11 in `shortcuts.rs`, 10 in
-`downloads.rs`, and 8 in `storage.rs`.
+There are 58 unit tests: 17 in `filters.rs`, 12 in `url_util.rs`, 11 in
+`shortcuts.rs`, 10 in `downloads.rs`, and 8 in `storage.rs`.
+
+### 1.2.0 shield verification
+
+A fixed local proxy/CONNECT+CA fixture (no external network, 4-rule user
+list including a beacon rule) measured distinct server-confirmed blocked
+resources rising from 5 in the baseline to **14** (+9, +180%): old 5 + new
+curated 6 + user-list 2 + beacon 1. The user-list exception
+`allow-me.test/ok.js`, allowed controls, and the redirect initial request
+reached the server as intended; the redirect target
+(`ct.pinterest.com/redirected.png`) still leaked because Servo 0.9 reports
+the original URL with `is_redirect=true` for followed redirects.
+`FENOVIA_SHIELD_LOG=1` produced 26 callback log lines (25 `webview` +
+1 `global`; 21 Script + 4 Image + 1 XmlHttpRequest) for the 14 distinct
+blocked resources due to parser-prefetch duplication, and the counter
+intentionally counts callbacks. Script navigation to
+`adform.net/landing.html` was denied (`source=navigation`, title stayed
+`Nav Fixture — Fenovia`); a direct main-frame load was cancelled
+(`source=webview`, server saw 0 requests, title `adform.net — Fenovia`).
+Cookie fixture `/cookies.html` → `/cookie-check.png`: baseline sent
+`Cookie: netcookie=1`; after, no Cookie header (readable Set-Cookie cleared
+at document start, `jscookie` never set), while a supplemental `HttpOnly`
+cookie still sent `Cookie: onlyhttp=1`. Fresh-config smoke captures at
+1280×800 exited 0 with 0-byte logs; Settings and Web are AE=0 with
+identical sha256 to the baseline (`34c26fde…58aefc` and `75fb9640…5f902`),
+NewTab differs only in the clock/date rect (1078 px, bbox x564–732
+y455–467), and the xdotool interaction pass passed both scenarios with
+empty logs. `cargo check --offline --locked --all-targets` had 0 warnings,
+`cargo test --offline --locked` passed 58 tests, and the release build was
+clean. See [CHANGELOG.md](CHANGELOG.md) and
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for full details and limits.
 
 ### 1.1.1 performance and pixel verification
 
@@ -347,8 +453,8 @@ The helper runs with a throwaway config dir, `FENOVIA_STILL=1`, and
 software GL under Xvfb + llvmpipe at 1280×800, waits for the Fenovia
 window, captures a root screenshot, and prints any non-empty Fenovia log.
 The `docs/native-1.1.0-*` captures were taken with it against the 1.1.0
-layout: both runs exited 0 with empty logs (filenames retained; the 1.1.1
-design is pixel-identical). A manual Xvfb + xdotool interaction pass also
+layout: both runs exited 0 with empty logs (filenames retained; the design
+is pixel-identical in 1.1.1 and 1.2.0). A manual Xvfb + xdotool interaction pass also
 verified real input routing:
 clicking the Settings search-engine control persisted `"search_engine": "Google"`,
 clicking the Restore-tabs checkbox persisted `"restore_tabs": false`, and
@@ -365,7 +471,7 @@ automation is a P0 item in [docs/UPGRADES.md](docs/UPGRADES.md).
   persistence, security model, and limitations.
 - [docs/UPGRADES.md](docs/UPGRADES.md) — prioritized P0–P3 roadmap with
   problems, proposed designs, files, risk, and impact.
-- [CHANGELOG.md](CHANGELOG.md) — release history; 1.1.1 is current.
+- [CHANGELOG.md](CHANGELOG.md) — release history; 1.2.0 is current.
 - [NOTICE.md](NOTICE.md) / [LICENSE](LICENSE) — attribution and MIT terms.
 
 Fenovia stands on [Servo](https://github.com/servo/servo),

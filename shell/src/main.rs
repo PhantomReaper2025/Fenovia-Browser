@@ -11,6 +11,8 @@
 //! context, egui blits it under the chrome. See NOTICE.md.
 
 mod downloads;
+#[allow(dead_code)]
+mod filters;
 mod icons;
 mod keyutils;
 mod liquid;
@@ -271,6 +273,7 @@ struct AppState {
     servo: Servo,
     offscreen: Rc<OffscreenRenderingContext>,
     downloads: downloads::DownloadManager,
+    filters: filters::FilterList,
     egui: RefCell<EguiGlow>,
     tabs: RefCell<Vec<Tab>>,
     active: Cell<usize>,
@@ -303,6 +306,61 @@ fn stats_enabled() -> bool {
         let normalized = value.to_string_lossy().trim().to_ascii_lowercase();
         !matches!(normalized.as_str(), "" | "0" | "false" | "no" | "off")
     })
+}
+
+const COOKIE_SHIELD_SCRIPT: &str = r#"(function(){
+  try {
+    var parts = document.cookie ? document.cookie.split(';') : [];
+    var dir = location.pathname.replace(/\/[^\/]*$/, '/') || '/';
+    var paths = dir === '/' ? ['/'] : ['/', dir];
+    for (var i = 0; i < parts.length; i++) {
+      var name = parts[i].split('=')[0].trim();
+      if (!name) continue;
+      for (var j = 0; j < paths.length; j++) {
+        document.cookie = name + '=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=' + paths[j];
+      }
+    }
+  } catch (e) {}
+  try {
+    Object.defineProperty(document, 'cookie', {
+      get: function() { return ''; },
+      set: function(_value) {},
+      configurable: true
+    });
+  } catch (e) {}
+})();"#;
+
+fn shield_log_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let Some(value) = std::env::var_os("FENOVIA_SHIELD_LOG") else {
+            return false;
+        };
+        let normalized = value.to_string_lossy().trim().to_ascii_lowercase();
+        !matches!(normalized.as_str(), "" | "0" | "false" | "no" | "off")
+    })
+}
+
+fn resource_type_for(
+    destination: content_security_policy::Destination,
+    websocket_handshake: bool,
+) -> filters::ResourceType {
+    use content_security_policy::Destination::*;
+    match destination {
+        Document => filters::ResourceType::Document,
+        Frame | IFrame => filters::ResourceType::Subdocument,
+        Script | Worker | SharedWorker | ServiceWorker | AudioWorklet | PaintWorklet => {
+            filters::ResourceType::Script
+        }
+        Style | Xslt => filters::ResourceType::Stylesheet,
+        Image => filters::ResourceType::Image,
+        Font => filters::ResourceType::Font,
+        Audio | Video | Track => filters::ResourceType::Media,
+        Report => filters::ResourceType::Ping,
+        None if websocket_handshake => filters::ResourceType::WebSocket,
+        None => filters::ResourceType::XmlHttpRequest,
+        Embed | Object | Manifest | Json | Text | WebIdentity => filters::ResourceType::Other,
+    }
 }
 
 impl AppState {
@@ -1111,10 +1169,7 @@ impl AppState {
         let script_to_add = {
             let mut slot = self.cookie_script.borrow_mut();
             if cookies && slot.is_none() {
-                let script = Rc::new(UserScript::new(
-                    "try { Object.defineProperty(document, 'cookie', { get: function(){ return ''; }, set: function(){}, configurable: true }); } catch (e) {}".to_string(),
-                    None,
-                ));
+                let script = Rc::new(UserScript::new(COOKIE_SHIELD_SCRIPT.to_string(), None));
                 *slot = Some(script.clone());
                 Some(script)
             } else {
@@ -1122,6 +1177,7 @@ impl AppState {
             }
         };
         if let Some(script) = script_to_add {
+            self.servo.site_data_manager().clear_cookies(None);
             self.user_content.add_script(script);
         }
         if !cookies {
@@ -1129,6 +1185,62 @@ impl AppState {
             if let Some(script) = script_to_remove {
                 self.user_content.remove_script(script);
             }
+        }
+    }
+
+    fn handle_web_resource(&self, source: &str, load: WebResourceLoad) {
+        let shield_trackers = self.persisted.borrow().shield_trackers;
+        if !shield_trackers {
+            return;
+        }
+        let (owned_url, doc_host, resource_type) = {
+            let request = load.request();
+            let owned_url: Url = request.url.clone().into_url();
+            let doc_host: Option<String> = request
+                .referrer_url
+                .as_ref()
+                .and_then(|url| url.host_str())
+                .map(|host| host.to_string());
+            let websocket_handshake = request
+                .headers
+                .get("upgrade")
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.eq_ignore_ascii_case("websocket"));
+            let resource_type = resource_type_for(request.destination, websocket_handshake);
+            (owned_url, doc_host, resource_type)
+        };
+        let rule = self
+            .filters
+            .evaluate(&filters::RequestInfo {
+                url: &owned_url,
+                document_host: doc_host.as_deref(),
+                resource_type,
+            })
+            .map(str::to_string);
+        if let Some(rule) = rule {
+            self.record_filter_block(source, &owned_url, resource_type, &rule);
+            let response = WebResourceResponse::new(owned_url);
+            let _ = load.intercept(response).cancel();
+            return;
+        }
+    }
+
+    fn record_filter_block(
+        &self,
+        source: &str,
+        url: &Url,
+        resource_type: filters::ResourceType,
+        rule: &str,
+    ) {
+        self.blocked.set(self.blocked.get() + 1);
+        if shield_log_enabled() {
+            eprintln!(
+                "[fenovia] shield block source={} host={} type={:?} rule={}",
+                source,
+                url.host_str().unwrap_or(""),
+                resource_type,
+                rule
+            );
         }
     }
 }
@@ -1206,21 +1318,35 @@ impl servo::WebViewDelegate for Delegate {
     }
 
     fn load_web_resource(&self, _webview: WebView, load: WebResourceLoad) {
+        unsafe { &*self.0 }.handle_web_resource("webview", load);
+    }
+
+    fn request_navigation(&self, webview: WebView, request: servo::NavigationRequest) {
         let state = unsafe { &*self.0 };
-        let request = load.request();
         let shield_trackers = state.persisted.borrow().shield_trackers;
-        if shield_trackers && !request.is_for_main_frame {
-            if let Some(host) = request.url.host_str() {
-                if url_util::is_tracker_host(host) {
-                    state.blocked.set(state.blocked.get() + 1);
-                    let response = WebResourceResponse::new(request.url.clone().into_url());
-                    let intercepted = load.intercept(response);
-                    intercepted.finish();
-                    return;
-                }
-            }
+        if !shield_trackers {
+            return;
         }
-        // Not intercepted: dropping the load lets it continue as normal.
+        let current_host = webview
+            .url()
+            .and_then(|url| url.host_str().map(|host| host.to_string()));
+        let rule = state
+            .filters
+            .evaluate(&filters::RequestInfo {
+                url: &request.url,
+                document_host: current_host.as_deref(),
+                resource_type: filters::ResourceType::Document,
+            })
+            .map(str::to_string);
+        if let Some(rule) = rule {
+            state.record_filter_block(
+                "navigation",
+                &request.url,
+                filters::ResourceType::Document,
+                &rule,
+            );
+            request.deny();
+        }
     }
 
     fn notify_load_status_changed(&self, webview: WebView, status: LoadStatus) {
@@ -1343,6 +1469,17 @@ impl servo::WebViewDelegate for Delegate {
         }
         state.update_window_title();
         state.window.request_redraw();
+    }
+}
+
+/// Global Servo delegate for resource loads without a target WebView. Holds a
+/// raw pointer back to AppState, which lives for the whole event loop; no Rc cycle.
+struct GlobalDelegate(*const AppState);
+
+impl servo::ServoDelegate for GlobalDelegate {
+    fn load_web_resource(&self, load: WebResourceLoad) {
+        let state = unsafe { &*self.0 };
+        state.handle_web_resource("global", load);
     }
 }
 
@@ -1560,13 +1697,9 @@ impl AppState {
             ctx.set_visuals(visuals);
         }
         if !liquid::still() && self.window.is_minimized() != Some(true) && !self.occluded.get() {
-            let predicted = std::time::Duration::try_from_secs_f32(
-                ctx.input(|i| i.predicted_dt),
-            )
-            .unwrap_or_default();
-            ctx.request_repaint_after(
-                std::time::Duration::from_secs_f32(1.0 / 60.0) + predicted,
-            );
+            let predicted = std::time::Duration::try_from_secs_f32(ctx.input(|i| i.predicted_dt))
+                .unwrap_or_default();
+            ctx.request_repaint_after(std::time::Duration::from_secs_f32(1.0 / 60.0) + predicted);
         }
         if stats_enabled() {
             let now = std::time::Instant::now();
@@ -3239,11 +3372,15 @@ impl ApplicationHandler<WakerEvent> for App {
         }
 
         let user_content = Rc::new(UserContentManager::new(&servo));
+        let filters = filters::FilterList::load_user_file(
+            &storage::state_path().with_file_name("filters.txt"),
+        );
         let state = Rc::new(AppState {
             window,
             servo,
             offscreen,
             downloads,
+            filters,
             egui: RefCell::new(egui),
             tabs: RefCell::new(Vec::new()),
             active: Cell::new(0),
@@ -3269,6 +3406,9 @@ impl ApplicationHandler<WakerEvent> for App {
             frames_ready_ignored: Cell::new(0),
             stats_next: Cell::new(None),
         });
+        state
+            .servo
+            .set_delegate(Rc::new(GlobalDelegate(Rc::as_ptr(&state))));
         state.apply_shield();
 
         let (restore_tabs, search_engine) = {

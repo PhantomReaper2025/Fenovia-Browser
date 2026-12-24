@@ -2,7 +2,7 @@
 //! 24-unit grid, `fill:none`, stroke-width 1.7, round caps/joins
 //! (the menu dots at stroke-width 3).
 
-use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke};
+use egui::{Color32, Painter, Pos2, Rect, Stroke};
 
 /// Icons are drawn at the SVG's rendered size (18px in `.ib` buttons,
 /// 14px in tabs/window controls).

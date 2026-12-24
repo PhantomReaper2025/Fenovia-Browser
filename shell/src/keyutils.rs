@@ -12,18 +12,6 @@ use winit::keyboard::{
     NamedKey as WinitNamedKey, PhysicalKey,
 };
 
-// Some shortcuts use Cmd on Mac and Control on other systems.
-#[cfg(target_os = "macos")]
-pub const CMD_OR_CONTROL: Modifiers = Modifiers::META;
-#[cfg(not(target_os = "macos"))]
-pub const CMD_OR_CONTROL: Modifiers = Modifiers::CONTROL;
-
-// Some shortcuts use Cmd on Mac and Alt on other systems.
-#[cfg(target_os = "macos")]
-pub const CMD_OR_ALT: Modifiers = Modifiers::META;
-#[cfg(not(target_os = "macos"))]
-pub const CMD_OR_ALT: Modifiers = Modifiers::ALT;
-
 trait FromWinitKeyEvent {
     fn from_winit_key_event(key_event: &KeyEvent) -> Self;
 }
@@ -36,7 +24,7 @@ impl FromWinitKeyEvent for Key {
             WinitKey::Character(ref string) => return Key::Character(string.to_string()),
             WinitKey::Unidentified(_) | WinitKey::Dead(_) => {
                 return Key::Named(NamedKey::Unidentified);
-            },
+            }
         };
 
         match named_key {
@@ -310,7 +298,7 @@ impl FromWinitKeyEvent for Key {
             WinitNamedKey::TVAudioDescription => Key::Named(NamedKey::TVAudioDescription),
             WinitNamedKey::TVAudioDescriptionMixDown => {
                 Key::Named(NamedKey::TVAudioDescriptionMixDown)
-            },
+            }
             WinitNamedKey::TVAudioDescriptionMixUp => Key::Named(NamedKey::TVAudioDescriptionMixUp),
             WinitNamedKey::TVContentsMenu => Key::Named(NamedKey::TVContentsMenu),
             WinitNamedKey::TVDataService => Key::Named(NamedKey::TVDataService),
@@ -597,7 +585,7 @@ pub fn keyboard_event_from_winit(key_event: &KeyEvent, state: ModifiersState) ->
         Code::from_winit_key_event(key_event),
         Location::from_winit_key_event(key_event),
         keyboard_modifiers_from_winit_modifiers(state),
-        false,
+        key_event.repeat,
         false,
     )
 }

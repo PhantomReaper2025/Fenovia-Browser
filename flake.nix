@@ -12,7 +12,7 @@
         pkgs = nixpkgs.legacyPackages.${system};
         fenovia = pkgs.rustPlatform.buildRustPackage {
           pname = "fenovia";
-          version = "1.0.0";
+          version = "1.1.0";
           src = ./shell;
           cargoLock.lockFile = ./shell/Cargo.lock;
           nativeBuildInputs = with pkgs; [ pkg-config cmake clang python3 autoconf213 yasm nasm ];

@@ -1,9 +1,11 @@
 [Desktop Entry]
 Type=Application
 Name=Fenovia
-Comment=Verdvia's browser — Servo engine, Resident inside
+Comment=Fenovia — Verdvia's browser, native Rust shell on the Servo engine
 Exec=fenovia %U
 Icon=fenovia
 Terminal=false
 Categories=Network;WebBrowser;
 MimeType=text/html;x-scheme-handler/http;x-scheme-handler/https;
+Keywords=web;browser;internet;servo;verdvia;
+StartupNotify=true

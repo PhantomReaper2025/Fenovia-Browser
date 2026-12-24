@@ -4,15 +4,18 @@
 //! applies the stylesheet's `invert(1) hue-rotate(180deg)` at .45
 //! opacity over `--ink` in-shader.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
 use egui::{Color32, CornerRadius, PaintCallback, Painter, Rect, Vec2};
 use egui_glow::{glow, CallbackFn};
 
-const VERT: &str = "attribute vec2 a;void main(){gl_Position=vec4(a,0.,1.);}";
+const VERT: &str = "#version 150 core
+in vec2 a;void main(){gl_Position=vec4(a,0.,1.);}";
 
-const FRAG: &str = r#"precision mediump float;uniform vec2 r,m;uniform float t;uniform float l;
+const FRAG: &str = r#"#version 150 core
+uniform vec2 r,m;uniform float t;uniform float l;
+out vec4 frag_color;
 void main(){vec2 uv=(gl_FragCoord.xy*2.-r)/min(r.x,r.y);vec2 q=uv*.85;
 float d=length(uv-m);q+=.12*exp(-d*d*5.)*sin(d*18.-t*3.);
 for(float i=1.;i<5.;i++){q+=.55/i*vec2(sin(i*q.y+t*.21+i),cos(i*q.x-t*.17+i*1.7));}
@@ -25,21 +28,34 @@ col*=1.-.28*dot(uv*.5,uv*.5);
 if(l>.5){vec3 inv=vec3(1.)-clamp(col,0.,1.);
 vec3 hue=vec3(dot(inv,vec3(-.574,1.43,.144)),dot(inv,vec3(.426,.43,.144)),dot(inv,vec3(.426,1.43,-.856)));
 col=mix(vec3(.933,.941,1.),clamp(hue,0.,1.),.45);}
-gl_FragColor=vec4(col,1.);}"#;
+frag_color=vec4(col,1.);}"#;
 
 /// `location.search.includes('still')` in the design; here an env flag
 /// freezes the field (and the repaint loop) for captures.
 pub fn still() -> bool {
-    std::env::var_os("FENOVIA_STILL").is_some()
+    static STILL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *STILL.get_or_init(|| {
+        let Some(value) = std::env::var_os("FENOVIA_STILL") else {
+            return false;
+        };
+        let normalized = value.to_string_lossy().trim().to_ascii_lowercase();
+        !matches!(normalized.as_str(), "" | "0" | "false" | "no" | "off")
+    })
 }
 
 struct GlState {
     program: glow::Program,
     vao: glow::VertexArray,
+    _buffer: glow::Buffer,
+    u_r: Option<glow::UniformLocation>,
+    u_m: Option<glow::UniformLocation>,
+    u_t: Option<glow::UniformLocation>,
+    u_l: Option<glow::UniformLocation>,
 }
 
 thread_local! {
     static LIQUID_GL: RefCell<Option<GlState>> = const { RefCell::new(None) };
+    static LIQUID_FAILED: Cell<bool> = const { Cell::new(false) };
 }
 
 fn build(gl: &glow::Context) -> Option<GlState> {
@@ -56,12 +72,22 @@ fn build(gl: &glow::Context) -> Option<GlState> {
                     "[fenovia] liquid shader: {}",
                     gl.get_shader_info_log(shader)
                 );
+                gl.delete_shader(shader);
                 None
             }
         };
-        let vs = compile(glow::VERTEX_SHADER, VERT)?;
-        let fs = compile(glow::FRAGMENT_SHADER, FRAG)?;
-        let program = gl.create_program().ok()?;
+        let Some(vs) = compile(glow::VERTEX_SHADER, VERT) else {
+            return None;
+        };
+        let Some(fs) = compile(glow::FRAGMENT_SHADER, FRAG) else {
+            gl.delete_shader(vs);
+            return None;
+        };
+        let Some(program) = gl.create_program().ok() else {
+            gl.delete_shader(vs);
+            gl.delete_shader(fs);
+            return None;
+        };
         gl.attach_shader(program, vs);
         gl.attach_shader(program, fs);
         gl.link_program(program);
@@ -70,6 +96,11 @@ fn build(gl: &glow::Context) -> Option<GlState> {
                 "[fenovia] liquid link: {}",
                 gl.get_program_info_log(program)
             );
+            gl.detach_shader(program, vs);
+            gl.detach_shader(program, fs);
+            gl.delete_shader(vs);
+            gl.delete_shader(fs);
+            gl.delete_program(program);
             return None;
         }
         gl.detach_shader(program, vs);
@@ -77,20 +108,46 @@ fn build(gl: &glow::Context) -> Option<GlState> {
         gl.delete_shader(vs);
         gl.delete_shader(fs);
 
-        let vao = gl.create_vertex_array().ok()?;
+        let Some(vao) = gl.create_vertex_array().ok() else {
+            gl.delete_program(program);
+            return None;
+        };
+        let Some(buffer) = gl.create_buffer().ok() else {
+            gl.delete_vertex_array(vao);
+            gl.delete_program(program);
+            return None;
+        };
         gl.bind_vertex_array(Some(vao));
-        let buffer = gl.create_buffer().ok()?;
         gl.bind_buffer(glow::ARRAY_BUFFER, Some(buffer));
         let mut bytes = Vec::with_capacity(24);
         for v in [-1.0f32, -1.0, 3.0, -1.0, -1.0, 3.0] {
             bytes.extend_from_slice(&v.to_le_bytes());
         }
         gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &bytes, glow::STATIC_DRAW);
-        let loc = gl.get_attrib_location(program, "a")?;
+        let Some(loc) = gl.get_attrib_location(program, "a") else {
+            gl.bind_vertex_array(None);
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
+            gl.delete_buffer(buffer);
+            gl.delete_vertex_array(vao);
+            gl.delete_program(program);
+            return None;
+        };
         gl.enable_vertex_attrib_array(loc);
         gl.vertex_attrib_pointer_f32(loc, 2, glow::FLOAT, false, 0, 0);
         gl.bind_vertex_array(None);
-        Some(GlState { program, vao })
+        let u_r = gl.get_uniform_location(program, "r");
+        let u_m = gl.get_uniform_location(program, "m");
+        let u_t = gl.get_uniform_location(program, "t");
+        let u_l = gl.get_uniform_location(program, "l");
+        Some(GlState {
+            program,
+            vao,
+            _buffer: buffer,
+            u_r,
+            u_m,
+            u_t,
+            u_l,
+        })
     }
 }
 
@@ -108,7 +165,16 @@ pub fn paint(painter: &Painter, rect: Rect, ink: Color32, light: bool, t: f32, m
             LIQUID_GL.with(|cell| {
                 let mut slot = cell.borrow_mut();
                 if slot.is_none() {
-                    *slot = build(gl);
+                    if LIQUID_FAILED.with(|failed| failed.get()) {
+                        return;
+                    }
+                    match build(gl) {
+                        Some(state) => *slot = Some(state),
+                        None => {
+                            LIQUID_FAILED.with(|failed| failed.set(true));
+                            return;
+                        }
+                    }
                 }
                 let Some(state) = slot.as_ref() else {
                     return;
@@ -116,21 +182,10 @@ pub fn paint(painter: &Painter, rect: Rect, ink: Color32, light: bool, t: f32, m
                 unsafe {
                     gl.bind_vertex_array(Some(state.vao));
                     gl.use_program(Some(state.program));
-                    gl.uniform_2_f32(
-                        gl.get_uniform_location(state.program, "r").as_ref(),
-                        vp.width_px as f32,
-                        vp.height_px as f32,
-                    );
-                    gl.uniform_2_f32(
-                        gl.get_uniform_location(state.program, "m").as_ref(),
-                        mouse.x,
-                        mouse.y,
-                    );
-                    gl.uniform_1_f32(gl.get_uniform_location(state.program, "t").as_ref(), t);
-                    gl.uniform_1_f32(
-                        gl.get_uniform_location(state.program, "l").as_ref(),
-                        light_f,
-                    );
+                    gl.uniform_2_f32(state.u_r.as_ref(), vp.width_px as f32, vp.height_px as f32);
+                    gl.uniform_2_f32(state.u_m.as_ref(), mouse.x, mouse.y);
+                    gl.uniform_1_f32(state.u_t.as_ref(), t);
+                    gl.uniform_1_f32(state.u_l.as_ref(), light_f);
                     gl.draw_arrays(glow::TRIANGLES, 0, 3);
                     gl.bind_vertex_array(None);
                 }

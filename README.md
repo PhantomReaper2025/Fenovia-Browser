@@ -13,16 +13,19 @@ Phantom's liquid-glass interface.
 The name: *fenestra* (window) + *via* (way). Verdvia is the system.
 Fenovia is its window.
 
-Release **1.1.0** (2026-12-24). See [CHANGELOG.md](CHANGELOG.md) for what
-changed and [docs/UPGRADES.md](docs/UPGRADES.md) for the honest, prioritized
-roadmap. The Resident panel and dial UI from 1.0.0 were removed in 1.0.1;
-this repository ships the browser shell and the persisted records intended
-for later Verdvia integration.
+Release **1.1.1** (2026-12-24), a patch on 1.1.0 adding background
+WebView throttling/frame coalescing and lower liquid-background cost with
+`FENOVIA_STATS` diagnostics and no UI/design changes. See
+[CHANGELOG.md](CHANGELOG.md) for what changed and
+[docs/UPGRADES.md](docs/UPGRADES.md) for the honest, prioritized roadmap.
+The Resident panel and dial UI from 1.0.0 were removed in 1.0.1; this
+repository ships the browser shell and the persisted records intended for
+later Verdvia integration.
 
 ![Fenovia new tab, native](docs/native-newtab.png)
 
-![Fenovia 1.1.0 new tab, headless Xvfb capture](docs/native-1.1.0-newtab.png)
-![Fenovia 1.1.0 settings, headless Xvfb capture](docs/native-1.1.0-settings.png)
+![Fenovia new tab, headless Xvfb capture (1.1.0 layout)](docs/native-1.1.0-newtab.png)
+![Fenovia settings, headless Xvfb capture (1.1.0 layout)](docs/native-1.1.0-settings.png)
 
 ## Engine
 
@@ -67,6 +70,15 @@ MPL-2.0; Fenovia's own code is MIT. See [NOTICE.md](NOTICE.md) and
   history), Bookmarks, Downloads, About — all drawn natively by egui.
 - **Persistence**: atomic pretty-printed JSON at `state.json` with 0600
   temp files on Unix and `.corrupt` backup on parse failure.
+- **Background throttling and lower liquid cost (1.1.1)**: only the active
+  web tab is shown/focused; hidden tabs and internal-page WebViews are
+  hidden and their frame-ready callbacks are ignored/coalesced, so idle
+  windows stop repainting from background pages. The liquid shader
+  scissor-clips fragment work to the top chrome band when opaque web
+  content covers the page, and continuous pacing targets 60 Hz (compensating
+  egui's `predicted_dt` subtraction). `FENOVIA_STATS=1` prints frame
+  counters to stderr; still-mode loading sweeps settle via a one-shot
+  repaint. No UI or design pixels changed.
 - **Packaging**: `flake.nix` (Nix package + dev shell), desktop entry, icon,
   and `packaging/install.sh`.
 
@@ -75,10 +87,15 @@ MPL-2.0; Fenovia's own code is MIT. See [NOTICE.md](NOTICE.md) and
 Fenovia does not claim these; they are tracked in
 [docs/UPGRADES.md](docs/UPGRADES.md):
 
-- Background tabs' WebViews stay alive and can keep animating/loading; there
-  is no throttling or suspension yet.
-- The full-window liquid shader runs at 60 fps even when covered by opaque
-  web content (unless `FENOVIA_STILL=1` or the window is minimized).
+- Background WebViews are throttled/hidden, not suspended: Servo 0.9 has
+  no full suspend API, so hidden tabs still run network requests and timers
+  at a ~1 Hz minimum; the active WebView keeps running while the window is
+  visible but unfocused. There is no reduced-motion/power-saver mode or
+  per-tab frame budget.
+- The full-window liquid shader runs over the full rect on NewTab/internal
+  pages (only web pages are scissored to the top chrome band), and
+  hardware GPU/battery costs have not been measured (measurements are
+  software GL under Xvfb on a shared host).
 - Cookie blocking is JavaScript-level `document.cookie` shadowing, not
   network `Set-Cookie` filtering, and only affects documents created while
   enabled.
@@ -171,9 +188,14 @@ fenovia [-h|--help] [-V|--version] [--new-tab] [URL ...]
   become searches. A URL whose path
   ends in a known download extension (`.zip`, `.pdf`, `.tar.gz`, `.iso`,
   `.mp4`, etc.) starts a download and opens the Downloads page.
-- `FENOVIA_STILL=1` freezes the liquid shader and stops the 16 ms repaint
-  polling for screenshots; values `0`, `false`, `no`, `off`, and empty are
-  treated as false.
+- `FENOVIA_STILL=1` freezes the liquid shader and stops the continuous
+  ~60 Hz repaint loop for screenshots; values `0`, `false`, `no`, `off`,
+  and empty are treated as false. Pending egui/one-shot repaints (including
+  a loading sweep settling) can still run.
+- `FENOVIA_STATS=1` prints `[fenovia] stats frames_drawn=...
+  frames_painted=... frames_ready_active=... frames_ready_ignored=...`
+  to stderr every 5 seconds; truthy parsing matches `FENOVIA_STILL`, and
+  it is silent when unset.
 
 ## Keyboard shortcuts
 
@@ -269,8 +291,8 @@ page cookies, and Upgrade to HTTPS; all toggles persist.
 
 | Path | Purpose |
 |---|---|
-| `shell/src/main.rs` | Window/event loop, app state, commands, Servo delegate, chrome and internal-page drawing, input/focus/IME routing, CLI |
-| `shell/src/liquid.rs` | GLSL liquid background ported from the design via glow `PaintCallback` |
+| `shell/src/main.rs` | Window/event loop, app state, commands, Servo delegate, background WebView visibility/focus throttling, frame-ready filtering, `FENOVIA_STATS`, chrome and internal-page drawing, input/focus/IME routing, CLI |
+| `shell/src/liquid.rs` | GLSL liquid background ported from the design via glow `PaintCallback`, with visible-rect scissor clipping |
 | `shell/src/theme.rs` | Dark/light tokens, Outfit loading, painting helpers, logo/favicon/chrome primitives |
 | `shell/src/icons.rs` | Chrome icons traced from `ui/index.html` SVG paths |
 | `shell/src/keyutils.rs` | winit→keyboard-types conversion, adapted from Servoshell (MPL-2.0) |
@@ -278,7 +300,7 @@ page cookies, and Upgrade to HTTPS; all toggles persist.
 | `shell/src/url_util.rs` | Address normalization, five search engines, tracker hosts, download-URL detection, filename sanitization/percent-decoding |
 | `shell/src/downloads.rs` | Threaded download manager, cancellation, progress, unique `.part` files, record recovery |
 | `shell/src/shortcuts.rs` | Pure keyboard shortcut mapping and repeatability |
-| `shell/Cargo.toml` | Crate metadata, version 1.1.0, dependencies |
+| `shell/Cargo.toml` | Crate metadata, version 1.1.1, dependencies |
 | `flake.nix` | Nix package and dev shell for Verdvia/NixOS |
 | `packaging/` | Desktop entry, icon, `install.sh` |
 | `scripts/fetch-servo.sh` | Legacy pinned Servo binary fetch from the pre-native shell |
@@ -297,6 +319,22 @@ cd shell && cargo test --offline
 There are 42 unit tests: 13 in `url_util.rs`, 11 in `shortcuts.rs`, 10 in
 `downloads.rs`, and 8 in `storage.rs`.
 
+### 1.1.1 performance and pixel verification
+
+`FENOVIA_STATS=1` prints per-session frame counters every 5 seconds
+(`frames_drawn`, `frames_painted`, `frames_ready_active`,
+`frames_ready_ignored`) and is silent when unset. In still-mode captures at
+1280×800 (Xvfb/llvmpipe, `FENOVIA_STILL=1`), baseline → 1.1.1 Settings is
+AE=0 with identical sha256; the Web page differs only in a 357×2
+loading-sweep strip that the one-shot settle removed, and NewTab differs
+only in the clock/date rect. Paired A/B measurements (2 reps, shared
+2-vCPU software GL) reduced CPU per rendered frame on web pages by
+~43–55% and raised fps ~80–110%, while still configs went from ~0.7–0.75
+cores to 0 cores / 0 frames. These are noisy shared-host software-GL
+numbers, not hardware GPU/battery results; the full 6-config matrix and
+caveats are in [CHANGELOG.md](CHANGELOG.md). There is no automated
+performance or CI harness yet.
+
 Headless screenshot smoke test (requires `xvfb-run`, `xdotool`, ImageMagick
 `import`, and a built release binary):
 
@@ -308,8 +346,10 @@ scripts/smoke-xvfb.sh docs/native-1.1.0-settings.png fenovia://settings
 The helper runs with a throwaway config dir, `FENOVIA_STILL=1`, and
 software GL under Xvfb + llvmpipe at 1280×800, waits for the Fenovia
 window, captures a root screenshot, and prints any non-empty Fenovia log.
-The 1.1.0 captures were taken with it: both runs exited 0 with empty logs.
-A manual Xvfb + xdotool interaction pass also verified real input routing:
+The `docs/native-1.1.0-*` captures were taken with it against the 1.1.0
+layout: both runs exited 0 with empty logs (filenames retained; the 1.1.1
+design is pixel-identical). A manual Xvfb + xdotool interaction pass also
+verified real input routing:
 clicking the Settings search-engine control persisted `"search_engine": "Google"`,
 clicking the Restore-tabs checkbox persisted `"restore_tabs": false`, and
 Ctrl+L followed by typing `fenovia` + colon + `//history` replaced the
@@ -325,7 +365,7 @@ automation is a P0 item in [docs/UPGRADES.md](docs/UPGRADES.md).
   persistence, security model, and limitations.
 - [docs/UPGRADES.md](docs/UPGRADES.md) — prioritized P0–P3 roadmap with
   problems, proposed designs, files, risk, and impact.
-- [CHANGELOG.md](CHANGELOG.md) — release history; 1.1.0 is current.
+- [CHANGELOG.md](CHANGELOG.md) — release history; 1.1.1 is current.
 - [NOTICE.md](NOTICE.md) / [LICENSE](LICENSE) — attribution and MIT terms.
 
 Fenovia stands on [Servo](https://github.com/servo/servo),

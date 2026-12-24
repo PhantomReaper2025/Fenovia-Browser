@@ -152,8 +152,17 @@ fn build(gl: &glow::Context) -> Option<GlState> {
 }
 
 /// Paint the field over `rect` on `painter` (a background-layer painter).
-/// `mouse` is the stylesheet's normalised pointer position.
-pub fn paint(painter: &Painter, rect: Rect, ink: Color32, light: bool, t: f32, mouse: Vec2) {
+/// `mouse` is the stylesheet's normalised pointer position. Only the
+/// intersecting part of `visible` is rasterised (the callback stays full `rect`).
+pub fn paint(
+    painter: &Painter,
+    rect: Rect,
+    visible: Rect,
+    ink: Color32,
+    light: bool,
+    t: f32,
+    mouse: Vec2,
+) {
     painter.rect_filled(rect, CornerRadius::ZERO, ink);
     let light_f = if light { 1.0 } else { 0.0 };
     painter.add(PaintCallback {
@@ -180,6 +189,40 @@ pub fn paint(painter: &Painter, rect: Rect, ink: Color32, light: bool, t: f32, m
                     return;
                 };
                 unsafe {
+                    let mut restore = None;
+                    if visible != rect {
+                        let [sw_u, sh_u] = info.screen_size_px;
+                        let sw = sw_u as i32;
+                        let sh = sh_u as i32;
+                        if vp.left_px == 0
+                            && vp.from_bottom_px == 0
+                            && vp.width_px == sw
+                            && vp.height_px == sh
+                        {
+                            let inter = visible.intersect(info.clip_rect);
+                            if inter.width() <= 0.0 || inter.height() <= 0.0 {
+                                return;
+                            }
+                            let ppp = info.pixels_per_point;
+                            let x0 = ((inter.min.x * ppp).round() as i32).clamp(0, sw);
+                            let x1 = ((inter.max.x * ppp).round() as i32).clamp(x0, sw);
+                            let y0 = ((inter.min.y * ppp).round() as i32).clamp(0, sh);
+                            let y1 = ((inter.max.y * ppp).round() as i32).clamp(y0, sh);
+                            let w = x1 - x0;
+                            let h = y1 - y0;
+                            if w <= 0 || h <= 0 {
+                                return;
+                            }
+                            let clip = info.clip_rect_in_pixels();
+                            gl.scissor(x0, sh - y1, w, h);
+                            restore = Some((
+                                clip.left_px,
+                                clip.from_bottom_px,
+                                clip.width_px,
+                                clip.height_px,
+                            ));
+                        }
+                    }
                     gl.bind_vertex_array(Some(state.vao));
                     gl.use_program(Some(state.program));
                     gl.uniform_2_f32(state.u_r.as_ref(), vp.width_px as f32, vp.height_px as f32);
@@ -188,6 +231,9 @@ pub fn paint(painter: &Painter, rect: Rect, ink: Color32, light: bool, t: f32, m
                     gl.uniform_1_f32(state.u_l.as_ref(), light_f);
                     gl.draw_arrays(glow::TRIANGLES, 0, 3);
                     gl.bind_vertex_array(None);
+                    if let Some((x, y, w, h)) = restore {
+                        gl.scissor(x, y, w, h);
+                    }
                 }
             });
         })),

@@ -1,7 +1,9 @@
 # Fenovia upgrades and roadmap
 
-Status for release **1.1.0** (2026-12-24). Every item below is **not yet fully
-implemented**. This is a prioritized engineering roadmap, not a feature
+Status for release **1.1.1** (2026-12-24). P0.1 (background WebView
+throttling) and P0.2 (liquid background cost) are implemented in 1.1.1
+with the residual limits noted under each item. All other items below are
+**not yet fully implemented**. This is a prioritized engineering roadmap, not a feature
 claim. Items are ordered P0 (do first) through P3 (longer term); each lists
 the problem, a proposed design, likely files, risk/effort, and expected
 impact. Designs are proposals and must be checked against the Servo 0.9
@@ -16,7 +18,44 @@ Current architecture and exact behavior are documented in
 
 ### P0.1 Background WebView throttling and suspension
 
-- **Status:** Not yet implemented.
+- **Status:** Implemented in 1.1.1 (partial).
+- **Implemented in 1.1.1:** `Tab.focused` and `Tab.shown` are tracked
+  separately (Servo defaults `true, true`), and `AppState.occluded` is fed
+  by `WindowEvent::Occluded`; suspended means
+  `occluded || window.is_minimized() == Some(true)`.
+  `sync_webview_focus` shows/focuses only the active `Page::Web` tab when
+  not suspended, hiding hidden tabs and WebViews behind internal/NewTab
+  pages, calling `WebView::show()`/`hide()` and `set_focused()` only on
+  state changes, marking `needs_paint` and redrawing when a tab becomes
+  shown; it runs on new tab, navigation, activation, close, load-status,
+  focus, occlusion, resize, and startup. `Delegate::notify_new_frame_ready`
+  accepts only frames for the active `Page::Web` tab that is shown and not
+  suspended; accepted frames coalesce into `needs_paint` + redraw, while
+  others are counted ignored without paint state or redraw. `Occluded` is
+  forwarded to egui without forcing redraws while occluded. `FENOVIA_STATS`
+  (truthy; unset silent) prints `frames_drawn`, `frames_painted`,
+  `frames_ready_active`, and `frames_ready_ignored` to stderr every 5 s.
+  Still-mode loading sweeps get a one-shot repaint to settle.
+- **What remains:** Servo 0.9 has no full suspend API; `hide()` only marks
+  hidden in paint/script, stopping CSS animations/`requestAnimationFrame`
+  and making `animating()` false while timers throttle to a ~1 Hz minimum,
+  so network and ≥1 Hz timers continue. The active WebView keeps running
+  while the window is visible but unfocused; occlusion notifications are
+  platform/window-manager dependent; there is no per-tab frame budget or
+  reduced-motion/power-saver mode; hardware GPU/battery measurement remains
+  P0.7/CI work.
+- **Evidence (1.1.1):** Paired A/B (baseline rebuilt from `cec179a` vs
+  final, alternating, 2 reps, 4 s settle/10 s window, shared 2-vCPU
+  llvmpipe): `eight_liquid` 60.78 → 27.49 CPU ms/frame (-54.8%) and 18.55
+  → 38.89 fps (+109.7%); `one_light_liquid` 48.82 → 27.73 ms/frame
+  (-43.2%) and 14.75 → 26.39 fps (+79.0%); `eight_still` 0.723 cores /
+  12.54 fps → 0 cores / 0 frames and `newtab_still` 0.746 cores / 9.45 fps
+  → 0 cores / 0 frames; all still configs 0.0000 cores in 3/3 unpaired
+  reps. Diagnostic example before/after: `eight_still` active=224/
+  ignored=1568 and active=192/ignored=1344 vs 0 frames drawn/0 CPU idle.
+  Caveats: shared-host load drift made the unpaired 6-config matrix noisy
+  (e.g. `one_light_liquid` mean -12.8%, median +22%); the free-running loop
+  saturates ~one core on this oversubscribed host; no hardware GPU data.
 - **Problem:** Every tab keeps a live Servo WebView. Background tabs keep
   animating, running timers, and loading; `notify_new_frame_ready` sets
   `needs_paint` and requests a window redraw without checking whether the
@@ -29,9 +68,10 @@ Current architecture and exact behavior are documented in
   keep the tab's last rendered surface or repaint it once on activation.
   Re-show and repaint before switching focus. Add instrumentation counting
   frames requested/painted per tab.
-- **Files:** `shell/src/main.rs` (`sync_webview_focus`, `paint_webview`,
-  `Delegate::notify_new_frame_ready`, tab activate/close/restore),
-  `docs/ARCHITECTURE.md` after implementation.
+- **Files:** `shell/src/main.rs` (`Tab`, `AppState`, `sync_webview_focus`,
+  `Delegate::notify_new_frame_ready`, `draw` stats and sweep one-shot,
+  `window_event` `Occluded`/`Resized`), `docs/ARCHITECTURE.md` after
+  implementation.
 - **Risk / effort:** Medium (M): requires verifying Servo 0.9 hide/suspend
   behavior and avoiding blank or stale frames on reselect; low risk to
   on-disk state.
@@ -40,7 +80,39 @@ Current architecture and exact behavior are documented in
 
 ### P0.2 Reduce idle GPU cost of the liquid background
 
-- **Status:** Not yet implemented.
+- **Status:** Implemented in 1.1.1 (partial).
+- **Implemented in 1.1.1:** `liquid::paint` keeps the full-window
+  `PaintCallback`, viewport, and uniforms but scissor-clips fragments to
+  `visible ∩ clip_rect` with `gl.scissor`, restoring
+  `info.clip_rect_in_pixels()` after drawing, skipping empty
+  intersections, and falling back to full viewport if the callback viewport
+  is not full screen. On an active `Page::Web` the visible rect is the top
+  chrome band (52 px strip + 56 px toolbar + optional 33 px marks) because
+  the opaque WebView blit covers `content_rect`; NewTab/internal pages use
+  the full rect. Continuous repaint requests compensate egui 0.34's
+  `predicted_dt` subtraction by requesting
+  `1/60 s + predicted_dt` (~16.67 ms effective) and are gated by
+  `!still && !minimized && !occluded`. Shader math/uniforms are unchanged
+  and output at any instant is identical. `FENOVIA_STATS` counts frames;
+  still-mode sweeps get a one-shot repaint.
+- **What remains:** No reduced-motion/power-saver mode, no cached offscreen
+  texture refresh-on-change scheme, and full-window liquid on
+  NewTab/internal pages intentionally keeps full-screen fragment work.
+  Hardware GPU fragment-cost/battery measurement remains P0.7/CI work; no
+  per-tab frame budget.
+- **Evidence (1.1.1):** Pixel proof at 1280×800 (`FENOVIA_STILL=1`,
+  Xvfb/llvmpipe): baseline → 1.1.1 Settings AE=0 and identical sha256
+  (`34c26fde...aefc`); Web differs only in the 357×2 y97–98 frozen sweep
+  strip (714 px); NewTab only in the 186×13 clock/date rect at x547 y455.
+  P0.1 reference → P0.2 Settings/Web AE=0 exact and NewTab only the clock
+  rect, so P0.2 is pixel-identical. Paired A/B: `eight_liquid` CPU/rendered
+  frame 60.78 → 27.49 ms (-54.8%), fps 18.55 → 38.89 (+109.7%);
+  `one_light_liquid` 48.82 → 27.73 ms (-43.2%), fps 14.75 → 26.39
+  (+79.0%); `newtab_liquid` full-screen 79.22 → 79.87 ms/frame (+0.8%,
+  unchanged by design), cores 0.709 → 0.667 (-5.9%); still `newtab` 0.746
+  → 0 cores. Caveats: 2-vCPU oversubscribed software GL, 2 reps, load
+  drift; no hardware GPU/battery measurement; full 6-config matrix not
+  overclaimed (`one_light_liquid` mean -12.8% but median +22%).
 - **Problem:** The GLSL liquid shader is drawn over the full window every
   16 ms while visible and not frozen, even when an opaque WebView covers
   most or all of it. `FENOVIA_STILL` and minimization are the only gates.
@@ -51,8 +123,8 @@ Current architecture and exact behavior are documented in
   covers the content area and pause the 16 ms request unless an animation
   (tab blob, sweep, popup, focus fade) is active; add a reduced-motion /
   power-saver mode; measure GPU and frame time before/after using P0.7.
-- **Files:** `shell/src/liquid.rs`, `shell/src/main.rs` (`draw`,
-  repaint scheduling), `shell/src/theme.rs`.
+- **Files:** `shell/src/liquid.rs`, `shell/src/main.rs` (`draw`, liquid
+  visible rect, repaint scheduling, stats), `shell/src/theme.rs`.
 - **Risk / effort:** Medium (M): clipping/scissor handling across egui
   layers and cached textures must preserve the design exactly; verify at
   multiple DPRs and resize.
@@ -142,8 +214,9 @@ Current architecture and exact behavior are documented in
   now launches a release build under `xvfb-run` with a throwaway config
   dir and `FENOVIA_STILL=1`, waits for the Fenovia window, captures a
   screenshot, and prints any non-empty stderr log; it was run manually for
-  `docs/native-1.1.0-newtab.png` and `docs/native-1.1.0-settings.png`.
-  CI automation, screenshot assertions, and interaction assertions
+  `docs/native-1.1.0-newtab.png` and `docs/native-1.1.0-settings.png`
+  (filenames retain the 1.1.0 layout capture; the design is unchanged in
+  1.1.1). CI automation, screenshot assertions, and interaction assertions
   (clicking shortcuts/typing) are not implemented.
 - **Problem:** The 42 unit tests and the smoke helper are only run
   manually; there is no enforced formatting, linting, build, or CI smoke
@@ -172,7 +245,11 @@ Current architecture and exact behavior are documented in
 
 ### P0.7 Performance measurement baseline
 
-- **Status:** Not yet implemented.
+- **Status:** Not yet implemented as a repeatable script/baseline; 1.1.1
+  added ad-hoc `FENOVIA_STATS` stderr counters, and manual paired A/B
+  software-GL measurements are recorded in [CHANGELOG.md](../CHANGELOG.md)
+  and [ARCHITECTURE.md](ARCHITECTURE.md). Hardware GPU/battery measurement
+  and a committed baseline remain open.
 - **Problem:** There is no baseline for startup time, idle CPU/GPU, memory
   per tab, frame timing, or download throughput, so optimization items
   cannot be evaluated. The manual `scripts/smoke-xvfb.sh` helper only

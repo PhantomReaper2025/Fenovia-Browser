@@ -1,6 +1,6 @@
 # Fenovia architecture
 
-This document describes release **1.1.0** (2026-12-24). Fenovia is Verdvia's
+This document describes release **1.1.1** (2026-12-24). Fenovia is Verdvia's
 browser: a single native Rust process embedding Servo for web rendering and
 drawing Phantom's liquid-glass chrome in egui over it. The old 0.2-era
 `fenovia.py` / `servoshell --headless` process boundary is gone. For the
@@ -110,18 +110,28 @@ WebView and mark tabs dirty.
 
 Inside `draw()`:
 
-- The background layer gets `liquid::paint` with the full rect, palette
-  ink, light flag, shader time (`t + 8`, or frozen at `8` in still mode),
-  and normalized pointer position. `liquid.rs` compiles/links a GLSL
-  `#version 150 core` program once per thread-local GL context (a simple
-  full-screen triangle; vertex `in vec2 a`, explicit
+- The background layer gets `liquid::paint` with the full window rect,
+  a visible rect, palette ink, light flag, shader time (`t + 8`, or frozen
+  at `8` in still mode), and normalized pointer position. The visible rect
+  narrows to the top chrome band (`full.min.y .. full.min.y + top_h`, where
+  `top_h` is the 52 px strip + 56 px toolbar + optional 33 px marks) on an
+  active `Page::Web` tab because the opaque WebView blit covers
+  `content_rect` below; otherwise it is the full rect. `liquid.rs`
+  compiles/links a GLSL `#version 150 core` program once per thread-local
+  GL context (a simple full-screen triangle; vertex `in vec2 a`, explicit
   `out vec4 frag_color` instead of WebGL-style `attribute`/`precision
   mediump`/`gl_FragColor`) because surfman/servo-paint-api creates an
   OpenGL 3.2 core profile, and draws with uniforms `r`, `m`, `t`, `l`;
   uniform locations are cached when the program is built and failed builds
-  are memoized per thread after deleting shaders/program/VAO/buffer. Light
-  mode mixes the shader's invert/hue-rotate result at 0.45. If shader setup
-  fails it logs and skips drawing.
+  are memoized per thread after deleting shaders/program/VAO/buffer. The
+  callback keeps the full window rect, full viewport, and uniforms
+  unchanged; fragment work is scissor-clipped to
+  `visible ∩ info.clip_rect` via `gl.scissor` (skipping when the
+  intersection is empty), then `info.clip_rect_in_pixels()` is restored
+  after the draw. If the callback viewport is not the full screen it falls
+  back to the full viewport. Light mode mixes the shader's
+  invert/hue-rotate result at 0.45. If shader setup fails it logs and skips
+  drawing.
 - Chrome is drawn in egui: tab strip (52 px), toolbar (56 px), optional
   bookmarks bar (33 px), floating menu and shield popups (270 px), a
   dynamic-width find popup (~218 px + hit text), and internal pages. Layout
@@ -131,20 +141,23 @@ Inside `draw()`:
   WebView when the size changed, applies the tab's zoom if it differs from
   `webview.page_zoom()`, and calls `webview.paint()` into the offscreen
   context only when `tab.needs_paint` (or a size change) is set, presenting
-  that offscreen context. It then adds a background-layer `PaintCallback`
-  that calls `render_to_parent_callback()` to blit the offscreen image into
-  the parent window under the egui chrome.
+  that offscreen context and incrementing `frames_painted`. It then adds a
+  background-layer `PaintCallback` that calls `render_to_parent_callback()`
+  to blit the offscreen image into the parent window under the egui chrome.
+  `paint_frame` increments `frames_drawn` each frame.
 - Native internal pages (`NewTab`, `Settings`, `History`, `Bookmarks`,
   `Downloads`, `About`) are pure egui; they are not Servo documents and do
   not require a WebView. `Page::from_address` maps `fenovia://...` strings to
   these variants. Each tab still owns an initialized WebView used when the
   tab switches to a web URL.
 
-Only the active tab is painted into the visible content rect. Background
-tabs remain alive; `notify_new_frame_ready` sets `needs_paint` on the
-matching tab and requests a redraw even for background tabs, so background
-work can still wake the UI loop. Background tab content is not painted until
-activated.
+Only the active tab is painted into the visible content rect. Other tabs'
+WebViews remain alive but hidden (see "Background WebView throttling and
+occlusion" below); hidden/internal WebView frame-ready callbacks are
+counted and ignored rather than setting paint state or requesting redraws.
+There is no full engine suspension in Servo 0.9: hidden WebViews still run
+network requests and timers at a ~1 Hz minimum, and their content is not
+painted until activated; activating a tab marks it dirty and redraws it.
 
 ## State model
 
@@ -179,7 +192,8 @@ Runtime-only state:
 
 - `Tab`: `webview`, `id`, `page`, `title: Arc<str>`, `url`, `zoom` (default
   1.0, clamped 0.3–3.0 by zoom commands; not persisted), `needs_paint`,
-  `visible`, pixel `size`.
+  `focused`, `shown` (both initialized to Servo's `true, true` defaults),
+  pixel `size`.
 - `Chrome`: location text plus `location_dirty`, focus request flags for
   location/new-tab search/find, `search_text`, `find_text`, popup open
   booleans and rects, `toolbar_height`, blob animation state, loading sweep
@@ -188,15 +202,23 @@ Runtime-only state:
   `RefCell<Vec<Tab>>`, active index, chrome, persisted state, current
   modifiers and cursor, `UserContentManager`, cookie script handle,
   session-only `blocked: Cell<u64>` (tracker request count), closed flag,
-  window focus flag, `pressed_web: Option<(WebViewId, ServoMouseButton)>`,
-  `pointer_in_page`, `ime_composing`.
+  window focus flag, `occluded: Cell<bool>` (fed by
+  `WindowEvent::Occluded`), `pressed_web: Option<(WebViewId,
+  ServoMouseButton)>`, `pointer_in_page`, `ime_composing`, and session
+  frame counters `frames_drawn`, `frames_painted`, `frames_ready_active`,
+  `frames_ready_ignored`, plus `stats_next` for 5-second diagnostics.
 
 `sync_chrome_location` only updates the address bar when `location_dirty` is
 false. Blurring the location field clears dirty and restores the current
-tab's URL/address. `sync_webview_focus` gives focus only to the active web
-tab when the window is focused; it calls `webview.set_focused(...)` on
-changes. Window title is `"<active tab title> — Fenovia"` when a title
-exists, otherwise `Fenovia`.
+tab's URL/address. `sync_webview_focus` computes
+`suspended = occluded || window.is_minimized() == Some(true)` and gives
+visibility and focus only to the active `Page::Web` tab when not suspended:
+it calls `WebView::show()`/`hide()` and `set_focused()` only when a tab's
+`shown`/`focused` state changed. Showing a tab marks `needs_paint` and
+requests a redraw. It runs after new tab, navigation, activation, close,
+load-status, focus, occlusion, and resize events, and at startup. Window
+title is `"<active tab title> — Fenovia"` when a title exists, otherwise
+`Fenovia`.
 
 ## Commands and navigation
 
@@ -252,8 +274,14 @@ URL template, and unknown values fall back to DuckDuckGo.
 pointer is safe only because `AppState` lives for the whole event loop and
 callbacks run while it is alive. Callbacks:
 
-- `notify_new_frame_ready(webview)` — marks that tab `needs_paint = true`
-  and requests a redraw (not filtered by active tab).
+- `notify_new_frame_ready(webview)` — acceptance is filtered and coalesced:
+  a frame is accepted only when the WebView belongs to the active tab,
+  `tab.page == Page::Web`, `tab.shown` is true, and the window is not
+  occluded or minimized (`suspended` false). Accepted frames set that
+  tab's `needs_paint = true` (coalescing multiple callbacks into one paint),
+  increment `frames_ready_active`, and request a redraw. All other
+  frame-ready callbacks increment `frames_ready_ignored` and do not set
+  paint state or request a redraw.
 - `notify_page_title_changed(webview, title)` — for non-empty titles on a
   `Page::Web` tab, stores the title, updates the matching history entry's
   title, updates the window title, and redraws.
@@ -343,12 +371,28 @@ IME:
 
 ## Repaint scheduler and liquid animation
 
-`draw()` calls `ctx.request_repaint_after(Duration::from_millis(16))` when
-`!liquid::still()` and the window is not minimized, keeping the liquid and
-egui animations around 60 fps. `liquid::still()` reads `FENOVIA_STILL` once
+`draw()` requests continuous repaints only when `!liquid::still()`, the
+window is not minimized, and `!occluded`: it adds
+`ctx.input(|i| i.predicted_dt)` (egui 0.34 subtracts `predicted_dt` from a
+requested delay, so a raw 16 ms request became 0 and ran uncapped) to
+`Duration::from_secs_f32(1.0 / 60.0)`. The scheduler therefore sees an
+effective ~16.67 ms (60 Hz) delay. The shader is a pure function of
+wall-clock `t`, viewport, pointer, and theme, so the rendered output at any
+instant is unchanged. `liquid::still()` reads `FENOVIA_STILL` once
 (`OnceLock`): unset, empty, `0`, `false`, `no`, and `off` are false; any
 other trimmed lowercase value is true. In still mode the shader time is
-fixed at `8` and the 16 ms polling stops.
+fixed at `8` and the continuous 60 Hz request stops, though pending
+egui/one-shot animation repaints can still run. When a loading sweep is
+active in still mode, `draw()` schedules a one-shot
+`request_repaint_after` for the remaining sweep duration so the 0.8 s
+sweep settles deterministically instead of freezing mid-line; normal-mode
+repaints also clear it.
+
+On `WindowEvent::Occluded`, `AppState.occluded` is updated,
+`sync_webview_focus()` runs, the event is forwarded to egui, and a redraw
+is requested only when occlusion ends (avoiding forced redraws while
+occluded). `WindowEvent::Resized` also calls `sync_webview_focus()` after
+marking tabs dirty.
 
 egui's requested repaint callback stores the earliest due time in a
 `Mutex<Option<Instant>>` and notifies the repaint thread's condvar. The
@@ -356,8 +400,48 @@ thread waits on the condvar, sleeps with `wait_timeout` until the earliest
 deadline, clears the deadline, and wakes the winit event loop through the
 shared `EventLoopProxy`. That proxy delivers `WakerEvent`, which calls
 `user_event` → `servo.spin_event_loop()`, `sync_downloads()`, and
-`request_redraw()`. Minimize/window focus only affect this gating via
-`is_minimized`; no GPU throttling exists beyond the still/minimized gate.
+`request_redraw()`.
+
+If `FENOVIA_STATS` is set truthy (same parsing rules as `FENOVIA_STILL`;
+unset = silent), `draw()` prints
+`[fenovia] stats frames_drawn=... frames_painted=... frames_ready_active=... frames_ready_ignored=...`
+to stderr every 5 seconds. `frames_drawn` counts `paint_frame()` calls,
+`frames_painted` counts actual `webview.paint()` calls, and the ready
+counters count accepted versus ignored `notify_new_frame_ready` callbacks.
+
+## Background WebView throttling and occlusion
+
+Servo 0.9 provides `WebView::show()`/`hide()` and no separate suspend API.
+Per Servo engine source, `hide()` marks the WebView hidden in paint/script,
+stops CSS animations and `requestAnimationFrame`, throttles timers to a
+~1 Hz minimum, and makes `animating()` false; network activity and ≥1 Hz
+timers continue, so it is throttling rather than full suspension.
+
+Fenovia tracks `Tab.focused` and `Tab.shown` separately (initialized to
+Servo defaults `true, true`). `sync_webview_focus()` computes
+`suspended = AppState.occluded || window.is_minimized() == Some(true)`;
+the desired `shown` state is `active tab && Page::Web && !suspended`, and
+the desired `focused` state is `window_focused && active tab &&
+Page::Web && !suspended`. It calls `WebView::show()`/`hide()` and
+`set_focused()` only when a tab's state changes. When a tab becomes shown,
+it marks `needs_paint` and requests a redraw, ensuring a fresh frame on
+activation. Hidden tabs and WebViews behind internal/NewTab pages are
+hidden even when the window is active.
+
+`Delegate::notify_new_frame_ready` accepts a frame only for the active
+tab when `page == Page::Web`, `shown` is true, and the window is neither
+occluded nor minimized. Accepted callbacks set `needs_paint` (coalescing
+into one paint) and redraw; all others are counted ignored and do not set
+paint state or request redraw. This fixed hidden/internal WebView
+frame-ready redraw storms (for example `NewTab-still` and `eight_still`
+previously repainted continuously).
+
+Residual limits: hidden WebViews still perform network requests and timers
+at ≥1 Hz; the active WebView keeps running while the window is visible but
+unfocused; occlusion delivery is platform/window-manager dependent;
+full-window liquid on NewTab/internal pages still costs full-screen
+fragment work by design; there is no reduced-motion/power-saver mode or
+per-tab frame budget.
 
 ## Downloads manager
 
@@ -516,10 +600,15 @@ a 0.8 s gradient underline started on navigation/load start. The design's
 The full prioritized roadmap with proposed designs and file lists is in
 [UPGRADES.md](UPGRADES.md). Current behavior worth knowing:
 
-- Performance: background tabs stay alive and can animate/load; background
-  frame-ready callbacks request redraws; the liquid shader runs full-window
-  at ~60 fps even under opaque web content unless frozen/minimized; no
-  throttling, suspension, or frame-cost budgeting.
+- Performance: background WebViews are hidden and their frame-ready
+  callbacks are ignored/coalesced, but Servo 0.9 has no full suspend, so
+  hidden WebViews still run network requests and ≥1 Hz timers; the active
+  WebView keeps running while the window is visible but unfocused. Liquid
+  fragment work is scissored to the top chrome band on web pages and
+  continuous repaint pacing targets 60 Hz, but full-window liquid on
+  NewTab/internal pages still costs full-screen fragment work. There is
+  no reduced-motion/power-saver mode or per-tab frame budget, and no
+  hardware GPU/battery measurements.
 - Compatibility: Servo is young; some sites will not behave as in Chromium.
   Internal pages are native egui, not web pages. The Ctrl+Shift+R /
   Shift+F5 hard-reload path is identical to reload in Servo 0.9.
@@ -560,13 +649,44 @@ unique part files, cancel flag behavior, recovery of removed/cancelled
 finals, filename/path helpers), 11 shortcuts (Alt, Ctrl, bookmarks/settings,
 zoom, tab navigation, function keys, Escape, modifier conflicts, macOS
 Command mapping, repeatability). There are no integration, performance, or
-CI tests in this release; CI and baseline measurement are P0 items in
-[UPGRADES.md](UPGRADES.md).
+CI tests in this release; CI and a repeatable performance baseline remain
+P0 items in [UPGRADES.md](UPGRADES.md).
+
+1.1.1 verification (manual, software GL under Xvfb/llvmpipe on a shared
+2-vCPU host, `FENOVIA_STILL=1` unless noted):
+
+- Pixel proof at 1280×800: baseline → 1.1.1 Settings is AE=0 with
+  identical sha256 (`34c26fde...aefc`); Web differs only in a 357×2 strip
+  at y97–98 (714 pixels, the fixed frozen loading sweep); NewTab differs
+  only in the 186×13 clock/date rect at x547 y455 (1075 changed pixels
+  total, all within the clock rect). P0.1 reference → P0.2 is Settings/Web
+  AE=0 and NewTab differs only in the clock rect, so P0.2 is
+  pixel-identical for the design.
+- Paired A/B (baseline rebuilt from `cec179a` vs final, alternating order,
+  2 reps, 4 s settle / 10 s window; final frame counts via `FENOVIA_STATS`):
+  `eight_liquid` CPU/frame 60.78 → 27.49 ms (-54.8%) and fps 18.55 →
+  38.89 (+109.7%); `one_light_liquid` 48.82 → 27.73 ms/frame (-43.2%)
+  and fps 14.75 → 26.39 (+79.0%); `newtab_liquid` full-screen liquid
+  79.22 → 79.87 ms/frame (+0.8%, unchanged); `eight_still` 0.723 → 0
+  cores / 12.54 fps → 0 frames, `newtab_still` 0.746 → 0 cores /
+  9.45 fps → 0 frames; all still configs 0.0000 cores in 3/3 unpaired
+  reps. Caveats: shared-host load drifted in the unpaired 6-config matrix
+  (e.g. `one_light_liquid` mean -12.8% but median +22%), and on this
+  oversubscribed host a free-running loop saturates ~one core; do not
+  generalize matrix deltas or claim hardware GPU/battery results.
+- Headless xdotool interaction verified persisted Settings search
+  engine and restore-tabs changes, Ctrl+L + typed `fenovia://history`
+  opening History, and URL/title tab switching with empty logs (0 bytes).
+- `cargo check --offline --locked --all-targets` and
+  `cargo build --release --offline --locked`: 0 warnings;
+  `cargo test --offline --locked`: 42 passed.
 
 Headless GUI smoke is the manual `scripts/smoke-xvfb.sh` helper
 (`xvfb-run`, `xdotool`, ImageMagick `import`, throwaway config dir,
 `FENOVIA_STILL=1`, software GL at 1280×800): it waits for the Fenovia
 window, captures a screenshot, and surfaces any non-empty log. The
 `docs/native-1.1.0-newtab.png` and `docs/native-1.1.0-settings.png`
-captures verified the liquid shader compiles and renders with an empty
-log; the script does not yet assert on images or interactions.
+captures (taken against the 1.1.0 layout) verified the liquid shader
+compiles and renders with an empty log; the script still forces
+`FENOVIA_STILL`, does not assert on images or interactions, and there is
+no CI workflow yet.

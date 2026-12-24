@@ -27,9 +27,9 @@ use std::sync::Arc;
 use downloads::DownloadRecord;
 
 use egui::{
+    text::{CCursor, CCursorRange},
     Align, Align2, Color32, CornerRadius, Frame, Id, Key, LayerId, Order, PaintCallback, Painter,
     Pos2, Rect, Sense, Shape, Stroke, TextEdit, Vec2,
-    text::{CCursor, CCursorRange},
 };
 use egui_glow::{CallbackFn, EguiGlow};
 use euclid::{Point2D, Scale, Size2D};
@@ -112,7 +112,8 @@ struct Tab {
     url: String,
     zoom: f32,
     needs_paint: bool,
-    visible: bool,
+    focused: bool,
+    shown: bool,
     size: (u32, u32),
 }
 
@@ -282,9 +283,26 @@ struct AppState {
     blocked: Cell<u64>,
     closed: Cell<bool>,
     window_focused: Cell<bool>,
+    occluded: Cell<bool>,
     pressed_web: Cell<Option<(WebViewId, ServoMouseButton)>>,
     pointer_in_page: Cell<bool>,
     ime_composing: Cell<bool>,
+    frames_drawn: Cell<u64>,
+    frames_painted: Cell<u64>,
+    frames_ready_active: Cell<u64>,
+    frames_ready_ignored: Cell<u64>,
+    stats_next: Cell<Option<std::time::Instant>>,
+}
+
+fn stats_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let Some(value) = std::env::var_os("FENOVIA_STATS") else {
+            return false;
+        };
+        let normalized = value.to_string_lossy().trim().to_ascii_lowercase();
+        !matches!(normalized.as_str(), "" | "0" | "false" | "no" | "off")
+    })
 }
 
 impl AppState {
@@ -354,19 +372,42 @@ impl AppState {
     fn sync_webview_focus(&self) {
         let index = self.active_tab_index();
         let window_focused = self.window_focused.get();
-        let mut updates = Vec::new();
+        let suspended = self.occluded.get() || self.window.is_minimized() == Some(true);
+        let mut visibility_updates = Vec::new();
+        let mut focus_updates = Vec::new();
+        let mut shown_any = false;
         {
             let mut tabs = self.tabs.borrow_mut();
             for (i, tab) in tabs.iter_mut().enumerate() {
-                let desired = window_focused && i == index && tab.page == Page::Web;
-                if tab.visible != desired {
-                    tab.visible = desired;
-                    updates.push((tab.webview.clone(), desired));
+                let active_web = i == index && tab.page == Page::Web;
+                let desired_shown = active_web && !suspended;
+                let desired_focused = window_focused && active_web && !suspended;
+                if tab.shown != desired_shown {
+                    tab.shown = desired_shown;
+                    visibility_updates.push((tab.webview.clone(), desired_shown));
+                    if desired_shown {
+                        tab.needs_paint = true;
+                        shown_any = true;
+                    }
+                }
+                if tab.focused != desired_focused {
+                    tab.focused = desired_focused;
+                    focus_updates.push((tab.webview.clone(), desired_focused));
                 }
             }
         }
-        for (webview, focused) in updates {
+        for (webview, shown) in visibility_updates {
+            if shown {
+                webview.show();
+            } else {
+                webview.hide();
+            }
+        }
+        for (webview, focused) in focus_updates {
             webview.set_focused(focused);
+        }
+        if shown_any {
+            self.window.request_redraw();
         }
     }
 
@@ -416,7 +457,8 @@ impl AppState {
                 url: target.to_string(),
                 zoom: 1.0,
                 needs_paint: true,
-                visible: true,
+                focused: true,
+                shown: true,
                 size: (0, 0),
             });
         }
@@ -1110,13 +1152,32 @@ impl servo::WebViewDelegate for Delegate {
     fn notify_new_frame_ready(&self, webview: WebView) {
         let state = unsafe { &*self.0 };
         let id = webview.id();
-        {
+        let active_index = state.active_tab_index();
+        let suspended = state.occluded.get() || state.window.is_minimized() == Some(true);
+        let accepted = {
             let mut tabs = state.tabs.borrow_mut();
-            if let Some(tab) = tabs.iter_mut().find(|t| t.id == id) {
-                tab.needs_paint = true;
+            let mut accepted = false;
+            for (i, tab) in tabs.iter_mut().enumerate() {
+                if tab.id == id {
+                    if i == active_index && tab.page == Page::Web && tab.shown && !suspended {
+                        tab.needs_paint = true;
+                        accepted = true;
+                    }
+                    break;
+                }
             }
+            accepted
+        };
+        if accepted {
+            state
+                .frames_ready_active
+                .set(state.frames_ready_active.get() + 1);
+            state.window.request_redraw();
+        } else {
+            state
+                .frames_ready_ignored
+                .set(state.frames_ready_ignored.get() + 1);
         }
-        state.window.request_redraw();
     }
 
     fn notify_page_title_changed(&self, webview: WebView, title: Option<String>) {
@@ -1498,8 +1559,32 @@ impl AppState {
             visuals.widgets.active.corner_radius = CornerRadius::same(19);
             ctx.set_visuals(visuals);
         }
-        if !liquid::still() && self.window.is_minimized() != Some(true) {
-            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        if !liquid::still() && self.window.is_minimized() != Some(true) && !self.occluded.get() {
+            let predicted = std::time::Duration::try_from_secs_f32(
+                ctx.input(|i| i.predicted_dt),
+            )
+            .unwrap_or_default();
+            ctx.request_repaint_after(
+                std::time::Duration::from_secs_f32(1.0 / 60.0) + predicted,
+            );
+        }
+        if stats_enabled() {
+            let now = std::time::Instant::now();
+            let due = match self.stats_next.get() {
+                Some(next) => now >= next,
+                None => true,
+            };
+            if due {
+                self.stats_next
+                    .set(Some(now + std::time::Duration::from_secs(5)));
+                eprintln!(
+                    "[fenovia] stats frames_drawn={} frames_painted={} frames_ready_active={} frames_ready_ignored={}",
+                    self.frames_drawn.get(),
+                    self.frames_painted.get(),
+                    self.frames_ready_active.get(),
+                    self.frames_ready_ignored.get()
+                );
+            }
         }
         let show_marks_cfg = self.persisted.borrow().show_bookmarks_bar;
         let active_index = self.active_tab_index();
@@ -1559,9 +1644,15 @@ impl AppState {
             }
             None => Vec2::new(9.0, 9.0),
         };
+        let liquid_visible = if active_page == Page::Web {
+            Rect::from_min_max(full.min, Pos2::new(full.max.x, full.min.y + top_h))
+        } else {
+            full
+        };
         liquid::paint(
             &ctx.layer_painter(LayerId::background()),
             full,
+            liquid_visible,
             pal.ink,
             light,
             if liquid::still() { 8.0 } else { t_now + 8.0 },
@@ -1862,10 +1953,18 @@ impl AppState {
             focus_glow(painter, omni_rect, 19.0, &pal, 3.0, 26.0, focus_fade);
         }
         if let Some(start) = chrome.sweep_start {
-            let p = start.elapsed().as_secs_f32() / 0.8;
+            let elapsed = start.elapsed().as_secs_f32();
+            let p = elapsed / 0.8;
             if p >= 1.0 {
                 chrome.sweep_start = None;
             } else {
+                if liquid::still() {
+                    // Let the one-shot loading sweep settle even when the
+                    // continuous animation loop is frozen for captures.
+                    ctx.request_repaint_after(std::time::Duration::from_secs_f32(
+                        (0.8 - elapsed).max(0.001),
+                    ));
+                }
                 let ease_out = |x: f32| 1.0 - (1.0 - x).powi(3);
                 let wfrac = if p < 0.9 { ease_out(p / 0.9) } else { 1.0 };
                 let alpha = if p > 0.9 { 1.0 - (p - 0.9) / 0.1 } else { 1.0 };
@@ -2093,6 +2192,7 @@ impl AppState {
                     .make_current()
                     .expect("offscreen context current");
                 webview.paint();
+                self.frames_painted.set(self.frames_painted.get() + 1);
                 self.offscreen.present();
             }
         }
@@ -3159,9 +3259,15 @@ impl ApplicationHandler<WakerEvent> for App {
             blocked: Cell::new(0),
             closed: Cell::new(false),
             window_focused: Cell::new(true),
+            occluded: Cell::new(false),
             pressed_web: Cell::new(None),
             pointer_in_page: Cell::new(false),
             ime_composing: Cell::new(false),
+            frames_drawn: Cell::new(0),
+            frames_painted: Cell::new(0),
+            frames_ready_active: Cell::new(0),
+            frames_ready_ignored: Cell::new(0),
+            stats_next: Cell::new(None),
         });
         state.apply_shield();
 
@@ -3256,6 +3362,7 @@ impl ApplicationHandler<WakerEvent> for App {
                     tab.needs_paint = true;
                 }
             }
+            state.sync_webview_focus();
             state.window.request_redraw();
         }
         if let WindowEvent::ScaleFactorChanged { scale_factor, .. } = &event {
@@ -3470,6 +3577,18 @@ impl ApplicationHandler<WakerEvent> for App {
                     .on_window_event(&state.window, &event);
                 state.window.request_redraw();
             }
+            WindowEvent::Occluded(occluded) => {
+                state.occluded.set(*occluded);
+                state.sync_webview_focus();
+                let _ = state
+                    .egui
+                    .borrow_mut()
+                    .on_window_event(&state.window, &event);
+                if !*occluded {
+                    state.window.request_redraw();
+                }
+                return;
+            }
             WindowEvent::KeyboardInput {
                 event: key_event, ..
             } => {
@@ -3619,6 +3738,7 @@ impl AppState {
     }
 
     fn paint_frame(&self) {
+        self.frames_drawn.set(self.frames_drawn.get() + 1);
         self.offscreen
             .make_current()
             .expect("offscreen context current");

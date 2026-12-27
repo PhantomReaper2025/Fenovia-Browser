@@ -478,8 +478,8 @@ fn open_download(
         same_host = same_host && current.host_str() == first_host.as_deref();
         let mut request = agent.get(current.as_str());
         if same_host {
-            let value = cookies(&current)
-                .and_then(|value| ureq::http::HeaderValue::from_str(&value).ok());
+            let value =
+                cookies(&current).and_then(|value| ureq::http::HeaderValue::from_str(&value).ok());
             if let Some(mut value) = value {
                 value.set_sensitive(true);
                 request = request.header(ureq::http::header::COOKIE, value);
@@ -1084,7 +1084,8 @@ mod tests {
                 let ok = cookie == "sid=1" || !path.starts_with("/private");
                 let reply = match reply {
                     Some((_, reply)) if ok => reply.clone(),
-                    _ => "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+                    _ => "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string(),
                 };
                 let _ = stream.write_all(reply.as_bytes());
             }
@@ -1093,7 +1094,11 @@ mod tests {
     }
 
     fn body(text: &str) -> String {
-        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", text.len(), text)
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            text.len(),
+            text
+        )
     }
 
     fn redirect(to: &str) -> String {
@@ -1105,16 +1110,18 @@ mod tests {
         let dir = TestDir::new(label);
         let asked = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&asked);
-        let manager = DownloadManager::new(dir.path.clone(), Vec::new(), || {}).with_cookies(
-            move |url| {
+        let manager =
+            DownloadManager::new(dir.path.clone(), Vec::new(), || {}).with_cookies(move |url| {
                 lock_mutex(&log).push(url.to_string());
                 with_cookie.then(|| "sid=1".to_string())
-            },
-        );
+            });
         manager.start(url, "12:00");
         let start = Instant::now();
         while is_active_status(&manager.records()[0].status) {
-            assert!(start.elapsed() < Duration::from_secs(20), "download did not end");
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "download did not end"
+            );
             std::thread::sleep(Duration::from_millis(10));
         }
         let record = manager.records()[0].clone();
@@ -1128,7 +1135,10 @@ mod tests {
         let (port, seen) = serve(vec![("/private.zip", body("secret"))]);
         let url = format!("http://127.0.0.1:{port}/private.zip");
         let (record, asked, text) = fetch("cookie-yes", &url, true);
-        assert_eq!((record.status.as_str(), text.as_str()), ("complete", "secret"));
+        assert_eq!(
+            (record.status.as_str(), text.as_str()),
+            ("complete", "secret")
+        );
         assert_eq!(asked, [url.clone()]);
         let (record, _, text) = fetch("cookie-no", &url, false);
         assert!(record.status.contains("403"), "{}", record.status);
@@ -1145,7 +1155,10 @@ mod tests {
         let base = format!("http://127.0.0.1:{port}");
         let (record, asked, _) = fetch("same-host", &format!("{base}/a.zip"), true);
         assert_eq!(record.status, "complete");
-        assert_eq!(asked, [format!("{base}/a.zip"), format!("{base}/private.zip")]);
+        assert_eq!(
+            asked,
+            [format!("{base}/a.zip"), format!("{base}/private.zip")]
+        );
         assert_eq!(*lock_mutex(&seen), ["/a.zip sid=1", "/private.zip sid=1"]);
     }
 
@@ -1158,7 +1171,10 @@ mod tests {
         let (port, first) = serve(vec![("/a.zip", redirect(&to))]);
         let url = format!("http://127.0.0.1:{port}/a.zip");
         let (record, asked, text) = fetch("cross-host", &url, true);
-        assert_eq!((record.status.as_str(), text.as_str()), ("complete", "open"));
+        assert_eq!(
+            (record.status.as_str(), text.as_str()),
+            ("complete", "open")
+        );
         assert_eq!(asked, [url]);
         assert_eq!(*lock_mutex(&first), ["/a.zip sid=1"]);
         assert_eq!(*lock_mutex(&other), ["/b.zip "]);

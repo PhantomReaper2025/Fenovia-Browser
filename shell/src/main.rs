@@ -288,6 +288,7 @@ struct AppState {
     servo: Servo,
     offscreen: Rc<OffscreenRenderingContext>,
     downloads: downloads::DownloadManager,
+    cookie_requests: std::sync::mpsc::Receiver<downloads::CookieRequest>,
     filters: filters::FilterList,
     egui: RefCell<EguiGlow>,
     tabs: RefCell<Vec<Tab>>,
@@ -1248,6 +1249,25 @@ impl AppState {
     fn start_download(&self, url: &str) {
         let _ = self.downloads.start(url, &clock_now());
         self.sync_downloads();
+    }
+
+    /// Pass the download workers' cookie questions to Servo. The answers arrive
+    /// in a later `spin_event_loop`, so the UI never waits for them.
+    fn answer_cookie_requests(&self) {
+        while let Ok(request) = self.cookie_requests.try_recv() {
+            let reply = request.reply;
+            self.servo.site_data_manager().cookies_for_url_async(
+                request.url,
+                servo::CookieSource::HTTP,
+                move |cookies| {
+                    let pairs: Vec<String> = cookies
+                        .iter()
+                        .map(|cookie| format!("{}={}", cookie.name(), cookie.value()))
+                        .collect();
+                    let _ = reply.send((!pairs.is_empty()).then(|| pairs.join("; ")));
+                },
+            );
+        }
     }
 
     fn sync_downloads(&self) {
@@ -3885,6 +3905,8 @@ impl ApplicationHandler<WakerEvent> for App {
         }
 
         let dl_waker = std::sync::Arc::new(std::sync::Mutex::new((*waker).clone()));
+        let (cookie_sender, cookie_requests) = std::sync::mpsc::channel();
+        let cookie_waker = std::sync::Mutex::new((*waker).clone());
         let servo = ServoBuilder::default()
             .event_loop_waker(Box::new(waker.clone()))
             .build();
@@ -3899,7 +3921,15 @@ impl ApplicationHandler<WakerEvent> for App {
                     waker.wake();
                 }
             },
-        );
+        )
+        .with_cookies(move |url| {
+            let wake = || {
+                if let Ok(waker) = cookie_waker.lock() {
+                    waker.wake();
+                }
+            };
+            downloads::ask_for_cookies(&cookie_sender, wake, url)
+        });
         let recovered = downloads.records();
         if persisted.downloads != recovered {
             persisted.downloads = recovered;
@@ -3915,6 +3945,7 @@ impl ApplicationHandler<WakerEvent> for App {
             servo,
             offscreen,
             downloads,
+            cookie_requests,
             filters,
             egui: RefCell::new(egui),
             tabs: RefCell::new(Vec::new()),
@@ -4008,6 +4039,7 @@ impl ApplicationHandler<WakerEvent> for App {
 
     fn user_event(&mut self, _event_loop: &winit::event_loop::ActiveEventLoop, _event: WakerEvent) {
         if let App::Running(state) = self {
+            state.answer_cookie_requests();
             state.servo.spin_event_loop();
             state.sync_downloads();
             state.window.request_redraw();

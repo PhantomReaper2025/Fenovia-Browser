@@ -19,6 +19,8 @@ mod liquid;
 mod page_error;
 mod shortcuts;
 mod storage;
+#[allow(dead_code)]
+mod suggest;
 mod theme;
 mod url_util;
 

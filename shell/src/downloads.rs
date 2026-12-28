@@ -179,12 +179,12 @@ impl DownloadManager {
                     &url_owned,
                     &path_for_thread,
                     &path_key,
-                    (&*dir).as_path(),
-                    &*records,
-                    &*cancels,
+                    dir.as_path(),
+                    &records,
+                    &cancels,
                     &*notify,
                     &*cookies,
-                    &*flag_for_thread,
+                    &flag_for_thread,
                 );
             });
 
@@ -330,8 +330,8 @@ fn filename_from_url(url: &str) -> String {
     let mut raw = String::new();
     match url::Url::parse(url) {
         Ok(parsed) => {
-            if let Some(segments) = parsed.path_segments() {
-                if let Some(last) = segments.last() {
+            if let Some(mut segments) = parsed.path_segments() {
+                if let Some(last) = segments.next_back() {
                     raw = last.to_string();
                 }
             }
@@ -724,15 +724,13 @@ fn run_download(
             let updated = {
                 let mut stored = lock_mutex(records);
                 match stored.iter_mut().find(|item| item.path == path_key) {
-                    Some(record) => {
-                        if record.status == "downloading" || record.status == "cancelling..." {
-                            record.size = total;
-                            true
-                        } else {
-                            false
-                        }
+                    Some(record)
+                        if record.status == "downloading" || record.status == "cancelling..." =>
+                    {
+                        record.size = total;
+                        true
                     }
-                    None => false,
+                    _ => false,
                 }
             };
             if updated && last_notify.elapsed() >= PROGRESS_NOTIFY_INTERVAL {

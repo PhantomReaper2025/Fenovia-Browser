@@ -223,6 +223,9 @@ fn save_persisted(state: &Persisted) {
     let _ = storage::save_json(&storage::state_path(), state);
 }
 
+/// A blob slide in flight: (from, to, start), each end as (x, width).
+type BlobAnim = ((f32, f32), (f32, f32), std::time::Instant);
+
 #[derive(Default, Clone)]
 struct Chrome {
     location: String,
@@ -243,7 +246,7 @@ struct Chrome {
     /// Displayed blob (x, width) and its in-flight slide animation
     /// (from, to, start) — .45s cubic-bezier(.3,1.5,.5,1).
     blob_rect: Option<(f32, f32)>,
-    blob_anim: Option<((f32, f32), (f32, f32), std::time::Instant)>,
+    blob_anim: Option<BlobAnim>,
     /// Omni loading sweep start (.sweep.go, .8s).
     sweep_start: Option<std::time::Instant>,
     /// Internal-page scroll (the design scrolls #view).
@@ -1527,8 +1530,7 @@ impl AppState {
         if let Some(rule) = rule {
             self.record_filter_block(source, &owned_url, resource_type, &rule);
             let response = WebResourceResponse::new(owned_url);
-            let _ = load.intercept(response).cancel();
-            return;
+            load.intercept(response).cancel();
         }
     }
 
@@ -2580,8 +2582,6 @@ impl AppState {
             commands.push(Command::ToggleBookmark);
         }
 
-        let menu_btn_rect;
-        let shield_btn_rect;
         let mut rx = right_x;
         if !narrow {
             if ib_button(ui, btn(rx), &pal, Icon::History, true, 18.0).clicked() {
@@ -2593,13 +2593,13 @@ impl AppState {
             }
             rx += 38.0;
         }
-        shield_btn_rect = btn(rx);
+        let shield_btn_rect = btn(rx);
         if ib_button(ui, shield_btn_rect, &pal, Icon::Shield, true, 18.0).clicked() {
             chrome.shield_open = !chrome.shield_open;
             chrome.menu_open = false;
         }
         rx += 38.0;
-        menu_btn_rect = btn(rx);
+        let menu_btn_rect = btn(rx);
         if ib_button(ui, menu_btn_rect, &pal, Icon::Menu, true, 18.0).clicked() {
             chrome.menu_open = !chrome.menu_open;
             chrome.shield_open = false;

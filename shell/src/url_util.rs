@@ -347,7 +347,7 @@ fn scheme_prefix(text: &str) -> Option<&str> {
 fn is_allowed_scheme(scheme: &str) -> bool {
     ALLOWED_SCHEMES
         .iter()
-        .any(|allowed| scheme.eq_ignore_ascii_case(*allowed))
+        .any(|allowed| scheme.eq_ignore_ascii_case(allowed))
 }
 
 fn is_http_scheme(scheme: &str) -> bool {
@@ -357,11 +357,11 @@ fn is_http_scheme(scheme: &str) -> bool {
 fn is_dangerous_scheme(scheme: &str) -> bool {
     DANGEROUS_SCHEMES
         .iter()
-        .any(|dangerous| scheme.eq_ignore_ascii_case(*dangerous))
+        .any(|dangerous| scheme.eq_ignore_ascii_case(dangerous))
 }
 
 fn host_port_part(text: &str) -> &str {
-    match text.find(|c| c == '/' || c == '?' || c == '#') {
+    match text.find(['/', '?', '#']) {
         Some(index) => &text[..index],
         None => text,
     }
@@ -391,10 +391,7 @@ fn split_host_port(authority: &str) -> Option<(&str, Option<&str>)> {
     }
 
     if authority.starts_with('[') {
-        let close = match authority.find(']') {
-            Some(index) => index,
-            None => return None,
-        };
+        let close = authority.find(']')?;
         let host = &authority[1..close];
         if host.is_empty() {
             return None;

@@ -76,9 +76,7 @@ fn build(gl: &glow::Context) -> Option<GlState> {
                 None
             }
         };
-        let Some(vs) = compile(glow::VERTEX_SHADER, VERT) else {
-            return None;
-        };
+        let vs = compile(glow::VERTEX_SHADER, VERT)?;
         let Some(fs) = compile(glow::FRAGMENT_SHADER, FRAG) else {
             gl.delete_shader(vs);
             return None;

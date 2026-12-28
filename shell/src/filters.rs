@@ -383,10 +383,9 @@ fn parse_options(text: &str) -> Option<RuleOptions> {
                 } else if let Some(name) = option.strip_prefix('~') {
                     let resource_type = parse_resource_type(name)?;
                     options.types_exclude.push(resource_type);
-                } else if let Some(resource_type) = parse_resource_type(&option) {
-                    options.types_include.push(resource_type);
                 } else {
-                    return None;
+                    let resource_type = parse_resource_type(&option)?;
+                    options.types_include.push(resource_type);
                 }
             }
         }
@@ -468,7 +467,7 @@ fn host_candidates(canonical: &str) -> Vec<usize> {
     };
     let after_scheme = &canonical[scheme_end..];
     let authority_end = after_scheme
-        .find(|ch| matches!(ch, '/' | '?' | '#' | '\\'))
+        .find(['/', '?', '#', '\\'])
         .unwrap_or(after_scheme.len());
     let authority = &after_scheme[..authority_end];
     if authority.is_empty() {

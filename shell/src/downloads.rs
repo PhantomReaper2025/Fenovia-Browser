@@ -459,6 +459,25 @@ fn truncate_message(message: &str, max_chars: usize) -> String {
     out
 }
 
+/// Validate each redirect before any subsequent request or cookie lookup.
+/// A download that has reached HTTPS must never silently downgrade to HTTP.
+fn resolve_download_redirect(current: &url::Url, location: &str) -> Result<url::Url, String> {
+    let next = current
+        .join(location)
+        .ok()
+        .filter(|next| {
+            matches!(next.scheme(), "http" | "https")
+                && next.host_str().is_some()
+                && next.username().is_empty()
+                && next.password().is_none()
+        })
+        .ok_or_else(|| "request failed: invalid redirect".to_string())?;
+    if current.scheme() == "https" && next.scheme() != "https" {
+        return Err("request failed: insecure HTTPS-to-HTTP redirect blocked".to_string());
+    }
+    Ok(next)
+}
+
 /// Request `url` and follow redirects by hand, because every request needs its own
 /// cookie lookup. A request to another host than the first one carries no cookie,
 /// and neither does any request after it. `Ok(None)` means cancelled.
@@ -491,13 +510,12 @@ fn open_download(
         if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
             return Ok(Some(response));
         }
-        let next = response
+        let location = response
             .headers()
             .get(ureq::http::header::LOCATION)
             .and_then(|value| value.to_str().ok())
-            .and_then(|value| current.join(value).ok())
-            .filter(|next| matches!(next.scheme(), "http" | "https") && next.host_str().is_some());
-        current = next.ok_or_else(|| "request failed: invalid redirect".to_string())?;
+            .ok_or_else(|| "request failed: invalid redirect".to_string())?;
+        current = resolve_download_redirect(&current, location)?;
     }
     Err("request failed: too many redirects".to_string())
 }
@@ -629,28 +647,33 @@ fn finalize_complete(
             flag_set || status_cancelling
         };
         match index {
-            Some(position) if !cancelled => match std::fs::rename(part, final_path) {
-                Ok(()) => {
-                    let record = &mut stored[position];
-                    record.status = "complete".to_string();
-                    record.size = bytes;
-                }
-                Err(error) => {
-                    let status = format!(
+            Some(position) if !cancelled => {
+                match std::fs::hard_link(part, final_path) {
+                    Ok(()) => {
+                        // The completed inode is now visible at the final name.
+                        // Both paths were created in the same download directory.
+                        let _ = std::fs::remove_file(part);
+                        let record = &mut stored[position];
+                        record.status = "complete".to_string();
+                        record.size = bytes;
+                    }
+                    Err(error) => {
+                        let status = format!(
                         "failed: {}",
-                        truncate_message(&format!("rename failed: {}", error), MAX_ERROR_CHARS)
+                        truncate_message(&format!("publish download failed (destination is never overwritten): {}", error), MAX_ERROR_CHARS)
                     );
-                    let record = &mut stored[position];
-                    record.status = status;
-                    record.size = bytes;
-                    drop(stored);
-                    let _ = std::fs::remove_file(part);
-                    let mut cancel_map = lock_mutex(cancels);
-                    cancel_map.remove(path_key);
-                    notify();
-                    return;
+                        let record = &mut stored[position];
+                        record.status = status;
+                        record.size = bytes;
+                        drop(stored);
+                        let _ = std::fs::remove_file(part);
+                        let mut cancel_map = lock_mutex(cancels);
+                        cancel_map.remove(path_key);
+                        notify();
+                        return;
+                    }
                 }
-            },
+            }
             Some(position) => {
                 let record = &mut stored[position];
                 if record.status != "cancelled" {
@@ -1008,6 +1031,45 @@ mod tests {
         let stored = records.lock().expect("lock");
         assert_eq!(stored[0].status, "cancelled");
         assert_eq!(stored[0].size, 4);
+    }
+
+    #[test]
+    fn finalization_never_overwrites_a_file_created_during_download() {
+        let dir = TestDir::new("no-clobber");
+        let final_path = dir.path.join("report.pdf");
+        let part = dir.path.join("report.pdf.part");
+        std::fs::write(&part, b"new download").unwrap();
+        std::fs::write(&final_path, b"existing user's file").unwrap();
+        let key = final_path.to_string_lossy().into_owned();
+        let records = Mutex::new(vec![sample_record(&key, "downloading", 12)]);
+        let cancels = Mutex::new(HashMap::new());
+        finalize_complete(&records, &cancels, &key, &part, &final_path, 12, &|| {});
+        assert_eq!(std::fs::read(&final_path).unwrap(), b"existing user's file");
+        assert!(!part.exists());
+        assert!(lock_mutex(&records)[0].status.starts_with("failed:"));
+    }
+
+    #[test]
+    fn redirect_policy_rejects_downgrade_and_credentials() {
+        let secure = url::Url::parse("https://example.test/a").unwrap();
+        let insecure = url::Url::parse("http://example.test/a").unwrap();
+        assert!(resolve_download_redirect(&secure, "http://example.test/b")
+            .unwrap_err()
+            .contains("insecure"));
+        assert!(resolve_download_redirect(&secure, "http://other.test/a").is_err());
+        assert!(resolve_download_redirect(&secure, "https://user:pass@other.test/a").is_err());
+        assert!(resolve_download_redirect(&secure, "file:///private").is_err());
+        assert_eq!(
+            resolve_download_redirect(&secure, "/b").unwrap().as_str(),
+            "https://example.test/b"
+        );
+        assert_eq!(
+            resolve_download_redirect(&insecure, "https://example.test/b")
+                .unwrap()
+                .as_str(),
+            "https://example.test/b"
+        );
+        assert!(resolve_download_redirect(&insecure, "/local-download").is_ok());
     }
 
     #[test]

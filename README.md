@@ -44,7 +44,7 @@ adds a lightweight core-test CI workflow. The address bar now ranks local
 bookmarks and history while typing, with keyboard and mouse selection.
 The 1.3.0 release history below
 describes the previous behavior. The full Linux/Servo release build and
-92 application tests pass on the developer's Linux build environment;
+94 application tests pass on the developer's Linux build environment;
 graphical integration testing remains required before release.
 
 ## Engine
@@ -115,7 +115,7 @@ MPL-2.0; Fenovia's own code is MIT. See [NOTICE.md](NOTICE.md) and
   panic or invoke `notify_crashed`).
 - **Downloads**: background-threaded downloads to `~/Downloads` with
   progress bytes, cancel/remove, interrupted-record recovery, atomic
-  `.part` rename, timeouts, a browser-like user agent, filename
+  `.part` publication without overwriting existing files, timeouts, a browser-like user agent, filename
   sanitization/percent-decoding, and a 4 GiB cap. Ctrl+S saves the current
   page URL's raw response (not a JS-rendered snapshot); known download
   extensions also trigger the manager.
@@ -172,7 +172,10 @@ Fenovia does not claim these; they are tracked in
   remains a heuristic, not a complete transport security policy.
 - Downloads query Servo's cookie jar for the exact request URL on the
   original host, stopping cookie forwarding after a cross-host redirect.
-  They still do not share general authentication/referrer headers, handle
+  HTTPS-to-HTTP and credential-bearing redirects are refused. Completion
+  uses a same-directory hard link before removing the part file, so a file
+  created after reservation is never overwritten (filesystems without
+  hard-link support report a failure). They still do not share general authentication/referrer headers, handle
   `Content-Disposition`, or receive page-initiated downloads from Servo.
 - No native context or copy/paste menus, drag-and-drop, favicons (letter avatars are used), reader mode,
   per-site permissions, private mode, extension support, print, or

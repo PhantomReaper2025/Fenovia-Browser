@@ -4,6 +4,7 @@
 
 - Replace silent HTTPS downgrade with an explicit one-time insecure HTTP action after generic upgrade failures. No fallback on certificate failures, no session-wide host bypass.
 - Refuse competing browser processes that use the same profile using an OS advisory lock. URL handoff remains future work.
+- Download workers refuse HTTPS-to-HTTP redirects and credential-bearing redirect targets; completed files are published without overwriting an existing destination.
 - Connect the address bar to the local suggestion engine (keyboard and mouse selection, credential-bearing URLs excluded).
 - Add locked engine-independent Rust tests and a read-only GitHub Actions core-check workflow; full app build and unit tests pass; Xvfb integration testing remains a release gate.
 

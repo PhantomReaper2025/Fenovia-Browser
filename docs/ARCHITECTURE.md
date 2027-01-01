@@ -754,14 +754,17 @@ Worker behavior:
   `Accept: */*`, rustls with platform certificate verifier, and an
   environment proxy when available. Workers ask the UI thread for Servo
   cookies for each exact URL on the original host; cookie forwarding stops
-  on the first cross-host redirect. Referrer and other authentication
-  headers are not integrated.
+  on the first cross-host redirect. HTTPS-to-HTTP and credential-bearing
+  redirects are refused before another request. Referrer and other
+  authentication headers are not integrated.
 - Reads in 64 KiB chunks; checks cancellation before and after reads; caps
   cumulative bytes at 4 GiB and fails if exceeded; writes to the part file;
   updates `size` every 256 KiB and throttles UI notifications to at most
   once per 200 ms; flushes and `sync_all`s before finishing.
-- On success, renames the part file over the reserved destination only if
-  the record still exists and was not marked cancel/cancelling; otherwise
+- On success, atomically publishes the completed part file by a same-directory
+  hard link and removes the temporary name only if the record still exists
+  and was not marked cancel/cancelling. Existing destinations are never
+  overwritten; filesystems without hard-link support report failure. Otherwise
   removes the part and leaves the record as cancelled (or removes it if the
   record was already removed). On cancel/failure, removes the part and
   marks the record (does not delete a previously completed destination).

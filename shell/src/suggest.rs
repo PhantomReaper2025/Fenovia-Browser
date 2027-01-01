@@ -1,6 +1,6 @@
 //! Ranking of address suggestions from the bookmarks and history that
 //! `Persisted` already holds. Pure: no file, clock, network or global state.
-//! Nothing calls it yet.
+//! The omnibox controller keeps results and keyboard selection local.
 
 use std::collections::HashMap;
 
@@ -13,6 +13,70 @@ pub struct Suggestion {
     pub title: String,
     pub url: String,
     pub bookmarked: bool,
+}
+
+/// Local omnibox UI state. No network requests are made and a navigation
+/// is selected only by the user's explicit keyboard or mouse action.
+#[derive(Clone, Debug, Default)]
+pub struct OmniboxSuggestions {
+    query: String,
+    items: Vec<Suggestion>,
+    selected: Option<usize>,
+}
+
+impl OmniboxSuggestions {
+    pub fn refresh(
+        &mut self,
+        query: &str,
+        bookmarks: &[(String, String)],
+        history: &[(String, String, String)],
+        limit: usize,
+    ) {
+        if self.query == query {
+            return;
+        }
+        self.query = query.to_owned();
+        self.items = suggest(query, bookmarks, history, limit);
+        self.selected = None;
+    }
+
+    pub fn items(&self) -> &[Suggestion] {
+        &self.items
+    }
+
+    pub fn selected(&self) -> Option<usize> {
+        self.selected
+    }
+
+    pub fn selected_url(&self) -> Option<&str> {
+        self.selected
+            .and_then(|index| self.items.get(index))
+            .map(|item| item.url.as_str())
+    }
+
+    /// Up/Down cycle through suggestions without altering the typed query.
+    pub fn cycle(&mut self, direction: i32) {
+        if self.items.is_empty() || direction == 0 {
+            return;
+        }
+        let count = self.items.len() as i32;
+        let current = self.selected.map(|i| i as i32);
+        self.selected = Some(match current {
+            Some(i) => (i + direction.signum()).rem_euclid(count) as usize,
+            None if direction < 0 => self.items.len() - 1,
+            None => 0,
+        });
+    }
+
+    /// Escape hides these results until the user changes the query.
+    pub fn dismiss(&mut self) {
+        self.items.clear();
+        self.selected = None;
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
 }
 
 /// How well a page matches. The order of the variants is the ranking order.
@@ -131,7 +195,11 @@ fn page_for<'p, 'a>(
     stored: &'a str,
 ) -> Option<&'p mut Page<'a>> {
     let parsed = Url::parse(stored).ok()?;
-    if !matches!(parsed.scheme(), "http" | "https") {
+    // Do not resurrect or display embedded credentials in a popup.
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
         return None;
     }
     let host = parsed.host_str().filter(|h| !h.is_empty())?.to_string();
@@ -225,6 +293,45 @@ mod tests {
 
     fn urls(found: &[Suggestion]) -> Vec<&str> {
         found.iter().map(|s| s.url.as_str()).collect()
+    }
+
+    #[test]
+    fn omnibox_selection_is_explicit_and_cycles() {
+        let bookmarks = vec![
+            ("Alpha".to_owned(), "https://alpha.example/".to_owned()),
+            ("Alpine".to_owned(), "https://alpine.example/".to_owned()),
+        ];
+        let mut state = OmniboxSuggestions::default();
+        state.refresh("al", &bookmarks, &[], 8);
+        assert_eq!(state.items().len(), 2);
+        assert_eq!(state.selected_url(), None);
+        state.cycle(1);
+        assert_eq!(state.selected_url(), Some("https://alpha.example/"));
+        state.cycle(1);
+        assert_eq!(state.selected_url(), Some("https://alpine.example/"));
+        state.cycle(1);
+        assert_eq!(state.selected_url(), Some("https://alpha.example/"));
+        state.cycle(-1);
+        assert_eq!(state.selected_url(), Some("https://alpine.example/"));
+        state.refresh("alp", &bookmarks, &[], 8);
+        assert_eq!(state.selected_url(), None);
+        state.cycle(-1);
+        assert_eq!(state.selected(), Some(1));
+    }
+
+    #[test]
+    fn omnibox_escape_stays_dismissed_until_query_changes() {
+        let bookmarks = vec![("Alpha".to_owned(), "https://alpha.example/".to_owned())];
+        let mut state = OmniboxSuggestions::default();
+        state.refresh("a", &bookmarks, &[], 8);
+        state.dismiss();
+        state.refresh("a", &bookmarks, &[], 8);
+        assert!(state.items().is_empty());
+        state.refresh("al", &bookmarks, &[], 8);
+        assert_eq!(state.items().len(), 1);
+        state.clear();
+        state.refresh("al", &bookmarks, &[], 8);
+        assert_eq!(state.items().len(), 1);
     }
 
     #[test]
@@ -432,21 +539,22 @@ mod tests {
     }
 
     #[test]
-    fn credentials_in_a_url_are_never_matched() {
+    fn credential_bearing_urls_are_never_suggested() {
         let history = visits(&[("Box", "https://alice:hunter2@box.test:8443/in?a=1#top")]);
-        for q in ["alice", "hunter2", "hunter", "@box", "alice:hunter2"] {
+        for q in [
+            "alice",
+            "hunter2",
+            "hunter",
+            "@box",
+            "box",
+            "box.test:8443/in",
+            "a=1",
+            "#top",
+        ] {
             assert!(suggest(q, &[], &history, 8).is_empty(), "{q}");
         }
-        for q in ["box.test:8443/in", "a=1", "#top"] {
-            assert_eq!(suggest(q, &[], &history, 8).len(), 1, "{q}");
-        }
-        // The stored URL is handed back unchanged.
-        assert_eq!(
-            suggest("box", &[], &history, 8)[0].url,
-            "https://alice:hunter2@box.test:8443/in?a=1#top"
-        );
-        let untitled = visits(&[("", "https://alice:hunter2@box.test/")]);
-        assert_eq!(suggest("box", &[], &untitled, 8)[0].title, "box.test");
+        let untitled = visits(&[("", "https://alice@box.test/")]);
+        assert!(suggest("box", &[], &untitled, 8).is_empty());
     }
 
     #[test]

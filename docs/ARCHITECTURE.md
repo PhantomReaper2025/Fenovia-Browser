@@ -811,6 +811,17 @@ whole state synchronously on the event thread.
 
 ## Internal pages and chrome
 
+The native omnibox maintains a capped, cached list of local suggestions
+using `suggest.rs` and the persisted bookmarks/history. Bare Up/Down
+selects a suggestion, Enter accepts only an explicitly selected item,
+Escape dismisses results, and a click opens a row. The foreground popup
+rect participates in event routing so mouse clicks are not passed through
+to web content. Query edits reset the selection, and tab/focus changes
+clear suggestions. Credential-bearing URLs are excluded. The full build
+and controller tests pass; end-to-end pointer/keyboard smoke tests remain
+pending in a graphical environment.
+
+
 All internal pages are native egui views routed through `Page`: `NewTab`
 (`fenovia://newtab`), `Settings`, `History`, `Bookmarks`, `Downloads`,
 `About`. `NewTab` is drawn with logo/wordmark/date, a search field
@@ -980,8 +991,7 @@ The full prioritized roadmap with proposed designs and file lists is in
   `LoadStatus::Complete`; `Stopped` is not used. The crash hook
   (`FENOVIA_TEST_ERROR=crash`) sets the error UI without invoking
   `notify_crashed` or forcing a real renderer panic. There is no persistent
-  security indicator for ordinary loaded HTTP pages, and the suggestion
-  ranking module is not yet connected to the address bar (P1.3).
+  security indicator for ordinary loaded HTTP pages.
 - Input/accessibility: IME is minimal, accessibility relies on egui's
   defaults, there is no native context/copy/paste menu or drag-and-drop,
   and wheel/touch gesture support is limited (no pinch zoom).
@@ -989,7 +999,8 @@ The full prioritized roadmap with proposed designs and file lists is in
   authentication, `Content-Disposition`, web-initiated downloads, resume,
   and retry automation remain incomplete. Ctrl+S saves raw URL content.
 - Settings/state: zoom is per-tab runtime state and is not restored; there
-  is no address-bar suggestion/autocomplete, favicons are letter avatars, no
+  is now a local address-bar suggestions popup (no online suggestions);
+  favicons are letter avatars, no
   reader mode, print, private mode, per-site permissions, extensions, or
   URL handoff from a second process. State saves are synchronous and
   whole-file; a profile lock now prevents competing writers.

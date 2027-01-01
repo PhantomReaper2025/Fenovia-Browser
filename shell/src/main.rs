@@ -20,7 +20,6 @@ mod page_error;
 mod profile_lock;
 mod shortcuts;
 mod storage;
-#[allow(dead_code)]
 mod suggest;
 mod theme;
 mod url_util;
@@ -231,6 +230,8 @@ struct Chrome {
     location: String,
     location_dirty: bool,
     location_focused: bool,
+    suggestions: suggest::OmniboxSuggestions,
+    suggestion_rect: Option<Rect>,
     focus_location_requested: bool,
     focus_search_requested: bool,
     search_text: String,
@@ -454,7 +455,11 @@ impl AppState {
         let scale = if scale > 0.0 { scale } else { 1.0 };
         let pos = Pos2::new(position.x as f32 / scale, position.y as f32 / scale);
         let chrome = self.chrome.borrow();
-        if pos.y < chrome.toolbar_height {
+        if pos.y < chrome.toolbar_height
+            || chrome
+                .suggestion_rect
+                .is_some_and(|rect| rect.contains(pos))
+        {
             return true;
         }
         if chrome.menu_open {
@@ -611,6 +616,8 @@ impl AppState {
             c.page_scroll = 0.0;
             c.sweep_start = Some(std::time::Instant::now());
             c.location_dirty = false;
+            c.suggestions.clear();
+            c.suggestion_rect = None;
             c.location_focused = false;
             c.menu_open = false;
             c.shield_open = false;
@@ -706,6 +713,8 @@ impl AppState {
         {
             let mut c = self.chrome.borrow_mut();
             c.location_dirty = false;
+            c.suggestions.clear();
+            c.suggestion_rect = None;
             c.page_scroll = 0.0;
             c.menu_open = false;
             c.shield_open = false;
@@ -755,6 +764,8 @@ impl AppState {
                 {
                     let mut chrome = self.chrome.borrow_mut();
                     chrome.location_dirty = false;
+                    chrome.suggestions.clear();
+                    chrome.suggestion_rect = None;
                     chrome.menu_open = false;
                     chrome.shield_open = false;
                     chrome.find_open = false;
@@ -805,6 +816,8 @@ impl AppState {
                     chrome.focus_location_requested = false;
                     chrome.location_focused = false;
                     chrome.location_dirty = false;
+                    chrome.suggestions.clear();
+                    chrome.suggestion_rect = None;
                     chrome.menu_rect = None;
                     chrome.shield_rect = None;
                     chrome.find_rect = None;
@@ -844,6 +857,8 @@ impl AppState {
         {
             let mut chrome = self.chrome.borrow_mut();
             chrome.location_dirty = false;
+            chrome.suggestions.clear();
+            chrome.suggestion_rect = None;
             chrome.location_focused = false;
             chrome.menu_open = false;
             chrome.shield_open = false;
@@ -946,6 +961,8 @@ impl AppState {
                     {
                         let mut chrome = self.chrome.borrow_mut();
                         chrome.location_dirty = false;
+                        chrome.suggestions.clear();
+                        chrome.suggestion_rect = None;
                         chrome.focus_search_requested = page == Page::NewTab;
                     }
                     self.sync_chrome_location();
@@ -2517,12 +2534,24 @@ impl AppState {
         if field.changed() {
             chrome.location_dirty = true;
         }
+        let clicking_suggestions = ctx.input(|i| {
+            (i.pointer.primary_down() || i.pointer.primary_clicked())
+                && i.pointer.latest_pos().is_some_and(|pos| {
+                    chrome
+                        .suggestion_rect
+                        .is_some_and(|rect| rect.contains(pos))
+                })
+        });
         let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
         let lost = field.lost_focus();
         if enter {
             commands.push(Command::Navigate(chrome.location.clone()));
-        } else if lost {
+            chrome.suggestions.clear();
+            chrome.suggestion_rect = None;
+        } else if lost && !clicking_suggestions {
             chrome.location_dirty = false;
+            chrome.suggestions.clear();
+            chrome.suggestion_rect = None;
             chrome.location = if active_page == Page::Web {
                 current_url.clone()
             } else if active_page == Page::NewTab {
@@ -2530,6 +2559,18 @@ impl AppState {
             } else {
                 active_page.address().to_string()
             };
+        }
+        if chrome.location_dirty && (field.has_focus() || clicking_suggestions) {
+            let persisted = self.persisted.borrow();
+            chrome.suggestions.refresh(
+                &chrome.location,
+                &persisted.bookmarks,
+                &persisted.history,
+                8,
+            );
+        } else {
+            chrome.suggestions.clear();
+            chrome.suggestion_rect = None;
         }
         // Border + focus glow + loading sweep over the omni box.
         let painter = ui.painter();
@@ -2684,6 +2725,16 @@ impl AppState {
         }
 
         // ---- Floating pops (.pop, .find) ----
+        if !chrome.suggestions.items().is_empty()
+            && !chrome.menu_open
+            && !chrome.shield_open
+            && !chrome.find_open
+        {
+            chrome.suggestion_rect =
+                self.draw_suggestion_pop(&ctx, &pal, &mut chrome, &mut commands, omni_rect);
+        } else {
+            chrome.suggestion_rect = None;
+        }
         if chrome.menu_open {
             let menu_rect_opt = self.draw_menu_pop(&ctx, &pal, &mut chrome, &mut commands, top_h);
             chrome.menu_rect = if chrome.menu_open {
@@ -3536,6 +3587,70 @@ impl AppState {
         }
     }
 
+    fn draw_suggestion_pop(
+        &self,
+        ctx: &egui::Context,
+        pal: &Palette,
+        chrome: &mut Chrome,
+        commands: &mut Vec<Command>,
+        anchor: Rect,
+    ) -> Option<Rect> {
+        let items = chrome.suggestions.items().to_vec();
+        let selected = chrome.suggestions.selected();
+        let width = anchor.width().max(220.0).min(ctx.content_rect().width());
+        let left = anchor.left().min(ctx.content_rect().right() - width);
+        let row_h = 44.0_f32;
+        let height = items.len() as f32 * row_h + 12.0;
+        let mut result = None;
+        let mut chosen = None;
+        egui::Area::new(Id::new("fenovia-suggestions"))
+            .order(Order::Foreground)
+            .fixed_pos(Pos2::new(left, anchor.bottom() + 4.0))
+            .constrain(false)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+                glass_surface(ui.painter(), rect, 15.0, pal.pop, pal);
+                for (i, item) in items.iter().enumerate() {
+                    let row = Rect::from_min_size(
+                        Pos2::new(rect.left() + 6.0, rect.top() + 6.0 + i as f32 * row_h),
+                        Vec2::new(width - 12.0, row_h),
+                    );
+                    let response = ui.allocate_rect(row, Sense::click());
+                    let painter = ui.painter();
+                    if response.hovered() || selected == Some(i) {
+                        rounded_fill(painter, row, 10.0, pal.raise);
+                    }
+                    let text_width = (row.width() - 24.0).max(1.0);
+                    let title = fit_text(painter, &item.title, outfit(14.0, 500), text_width);
+                    let url = fit_text(painter, &item.url, outfit(12.0, 400), text_width);
+                    left_text(
+                        painter,
+                        Pos2::new(row.left() + 12.0, row.top() + 12.0),
+                        &title,
+                        outfit(14.0, 500),
+                        pal.text,
+                    );
+                    left_text(
+                        painter,
+                        Pos2::new(row.left() + 12.0, row.top() + 31.0),
+                        &url,
+                        outfit(12.0, 400),
+                        pal.dim,
+                    );
+                    if response.clicked() {
+                        chosen = Some(item.url.clone());
+                    }
+                }
+                result = Some(rect);
+            });
+        if let Some(url) = chosen {
+            chrome.suggestions.clear();
+            commands.push(Command::Navigate(url));
+            return None;
+        }
+        result
+    }
+
     fn draw_menu_pop(
         &self,
         ctx: &egui::Context,
@@ -4062,6 +4177,8 @@ impl ApplicationHandler<WakerEvent> for App {
                 {
                     let mut chrome = state.chrome.borrow_mut();
                     chrome.location_dirty = false;
+                    chrome.suggestions.clear();
+                    chrome.suggestion_rect = None;
                     chrome.location_focused = false;
                     chrome.menu_open = false;
                     chrome.shield_open = false;
@@ -4223,6 +4340,8 @@ impl ApplicationHandler<WakerEvent> for App {
                                 let mut chrome = state.chrome.borrow_mut();
                                 chrome.location_focused = false;
                                 chrome.location_dirty = false;
+                                chrome.suggestions.clear();
+                                chrome.suggestion_rect = None;
                                 chrome.focus_find_requested = false;
                                 chrome.focus_location_requested = false;
                                 chrome.focus_search_requested = false;
@@ -4377,6 +4496,55 @@ impl ApplicationHandler<WakerEvent> for App {
                     );
                 let browser_overlay = menu_open || shield_open || find_open || location_focused;
                 let mods = state.modifiers.get();
+                if location_focused
+                    && !menu_open
+                    && !shield_open
+                    && !find_open
+                    && key_event.state == ElementState::Pressed
+                    && !mods.shift_key()
+                    && !mods.control_key()
+                    && !mods.alt_key()
+                    && !mods.super_key()
+                    && !state.ime_composing.get()
+                {
+                    use winit::keyboard::{Key as WinitKey, NamedKey};
+                    let mut selected_url = None;
+                    let handled = {
+                        let mut chrome = state.chrome.borrow_mut();
+                        if chrome.suggestions.items().is_empty() {
+                            false
+                        } else {
+                            match key_event.logical_key {
+                                WinitKey::Named(NamedKey::ArrowDown) => {
+                                    chrome.suggestions.cycle(1);
+                                    true
+                                }
+                                WinitKey::Named(NamedKey::ArrowUp) => {
+                                    chrome.suggestions.cycle(-1);
+                                    true
+                                }
+                                WinitKey::Named(NamedKey::Escape) => {
+                                    chrome.suggestions.dismiss();
+                                    chrome.suggestion_rect = None;
+                                    true
+                                }
+                                WinitKey::Named(NamedKey::Enter) => {
+                                    selected_url =
+                                        chrome.suggestions.selected_url().map(str::to_owned);
+                                    selected_url.is_some()
+                                }
+                                _ => false,
+                            }
+                        }
+                    };
+                    if handled {
+                        if let Some(url) = selected_url {
+                            state.apply(Command::Navigate(url));
+                        }
+                        state.window.request_redraw();
+                        return;
+                    }
+                }
                 let bare_escape = escape_pressed
                     && !mods.shift_key()
                     && !mods.control_key()

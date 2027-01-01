@@ -40,9 +40,11 @@ later Verdvia integration.
 This development patch makes HTTP fallback an explicit, one-time choice
 after a failed HTTPS upgrade, never an automatic downgrade on certificate
 errors. It also prevents two processes from writing the same profile and
-adds a lightweight core-test CI workflow. The 1.3.0 release history below
+adds a lightweight core-test CI workflow. The address bar now ranks local
+bookmarks and history while typing, with keyboard and mouse selection.
+The 1.3.0 release history below
 describes the previous behavior. The full Linux/Servo release build and
-90 application tests pass on the developer's Linux build environment;
+92 application tests pass on the developer's Linux build environment;
 graphical integration testing remains required before release.
 
 ## Engine
@@ -67,6 +69,12 @@ MPL-2.0; Fenovia's own code is MIT. See [NOTICE.md](NOTICE.md) and
   back/forward/reload/home, address-bar search, bookmarks bar + star,
   session restore, closed-tab stack (20 entries, Ctrl+Shift+T), loading
   sweep, address-bar revert on blur, page title in the window title.
+- **Address suggestions (unreleased)**: while editing the address bar,
+  up to eight local history/bookmark matches appear in a native popup.
+  Up/Down selects, Enter opens the selected result (otherwise normal
+  navigation/search), Escape dismisses, and a mouse click opens a row.
+  Credential-bearing URLs are excluded; no remote suggestion requests.
+  Ranking/controller tests pass; graphical interaction tests are pending.
 - **Five search engines**: DuckDuckGo (default), Google, Bing, Brave, and
   Startpage; cycle from Settings.
 - **Per-tab native page zoom**: `WebView::set_page_zoom`, 0.3–3.0, with
@@ -161,14 +169,12 @@ Fenovia does not claim these; they are tracked in
   JS navigations, iframe HTTP children (blocked as mixed content),
   POST/non-GET forms, or redirect/subresource hops. Error/fallback detection
   uses exact Servo built-in error titles at `LoadStatus::Complete`; this
-  remains a heuristic, not a complete transport security policy. There is no address-bar
-  suggestion/autocomplete (P1.3).
+  remains a heuristic, not a complete transport security policy.
 - Downloads query Servo's cookie jar for the exact request URL on the
   original host, stopping cookie forwarding after a cross-host redirect.
   They still do not share general authentication/referrer headers, handle
   `Content-Disposition`, or receive page-initiated downloads from Servo.
-- No address-bar suggestions/autocomplete, native context or copy/paste
-  menus, drag-and-drop, favicons (letter avatars are used), reader mode,
+- No native context or copy/paste menus, drag-and-drop, favicons (letter avatars are used), reader mode,
   per-site permissions, private mode, extension support, print, or
   second-instance URL handoff.
 - Find on internal pages is a cosmetic count only; web find reports no hit
@@ -413,7 +419,7 @@ page cookies, and Upgrade to HTTPS; all toggles persist.
   panic.
 - Not implemented: private mode, per-site permissions, OS sandboxing,
   extension support, reader mode, print, native context/copy menus,
-  address-bar suggestions (P1.3), and drag-and-drop. See
+  and drag-and-drop. See
   [docs/UPGRADES.md](docs/UPGRADES.md).
 
 ## Persistence
@@ -465,6 +471,7 @@ page cookies, and Upgrade to HTTPS; all toggles persist.
 | `shell/src/filters.rs` | Request filter engine: 90-domain bundled list, ABP/uBO subset parser/matcher, options/exceptions, user `filters.txt` loader, stats |
 | `shell/src/downloads.rs` | Threaded download manager, cancellation, progress, unique `.part` files, record recovery |
 | `shell/src/shortcuts.rs` | Pure keyboard shortcut mapping and repeatability |
+| `shell/src/suggest.rs` | Local ranked omnibox suggestions and selection controller |
 | `shell/Cargo.toml` | Crate metadata, version 1.3.0, dependencies (`content-security-policy = "0.9"` for filter destination mapping) |
 | `flake.nix` | Nix package and dev shell for Verdvia/NixOS |
 | `packaging/` | Desktop entry, icon, `install.sh` |

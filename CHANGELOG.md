@@ -1,10 +1,11 @@
 # Changelog
 
-## Unreleased — candidate security and reliability hardening
+## Unreleased — candidate security, reliability and usability upgrades
 
 - Replace silent HTTPS downgrade with an explicit one-time insecure HTTP action after generic upgrade failures. No fallback on certificate failures, no session-wide host bypass.
 - Refuse competing browser processes that use the same profile using an OS advisory lock. URL handoff remains future work.
-- Add locked engine-independent Rust tests and a read-only GitHub Actions core-check workflow; full app compilation and Xvfb integration tests remain release gates.
+- Connect the address bar to the local suggestion engine (keyboard and mouse selection, credential-bearing URLs excluded).
+- Add locked engine-independent Rust tests and a read-only GitHub Actions core-check workflow; full app build and unit tests pass; Xvfb integration testing remains a release gate.
 
 ## 1.3.0 — 2026-12-24 (P0.4 HTTPS-first navigations + fallback, P0.5 native error pages/crash recovery)
 

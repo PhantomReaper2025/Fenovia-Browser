@@ -35,6 +35,16 @@ later Verdvia integration.
 ![Fenovia new tab, headless Xvfb capture (1.1.0 layout; UI unchanged in 1.3.0)](docs/native-1.1.0-newtab.png)
 ![Fenovia settings, headless Xvfb capture (1.1.0 layout; UI unchanged in 1.3.0)](docs/native-1.1.0-settings.png)
 
+## Unreleased hardening work
+
+This development patch makes HTTP fallback an explicit, one-time choice
+after a failed HTTPS upgrade, never an automatic downgrade on certificate
+errors. It also prevents two processes from writing the same profile and
+adds a lightweight core-test CI workflow. The 1.3.0 release history below
+describes the previous behavior. The full Linux/Servo release build and
+90 application tests pass on the developer's Linux build environment;
+graphical integration testing remains required before release.
+
 ## Engine
 
 Fenovia renders with **[Servo](https://github.com/servo/servo)**, the
@@ -70,8 +80,8 @@ MPL-2.0; Fenovia's own code is MIT. See [NOTICE.md](NOTICE.md) and
   `document.cookie` with jar clearing when enabled; non-local HTTP is
   upgraded to HTTPS by the shared HTTPS-first policy on all
   Fenovia-controlled navigations (CLI startup, restored/reopened tabs,
-  address bar, dials, bookmarks, history, Home) with a one-shot HTTPS→HTTP
-  fallback and session-only per-host downgrade. The shield popup footer
+  address bar, dials, bookmarks, history, Home) with an explicit one-time
+  HTTP fallback option on generic upgrade failure (not certificate errors). The shield popup footer
   shows the session's blocked callback count only when it is greater than
   zero, and `FENOVIA_SHIELD_LOG=1` logs block details. Syntax, coverage, and
   engine limits below.
@@ -79,11 +89,11 @@ MPL-2.0; Fenovia's own code is MIT. See [NOTICE.md](NOTICE.md) and
   shared `secure_navigation_target` policy (localhost/loopback/private
   IPv4/`::1`/`.local`/`.localhost` excluded; explicit `:80` dropped;
   non-80 ports/path/query/fragment preserved). Failed upgraded HTTPS loads
-  detected by exact Servo error titles (`Error loading page`,
-  `Certificate error`) at `LoadStatus::Complete` get one bounded HTTP
-  fallback and mark the host downgraded for the session; a second failure
-  shows the native fallback-failed card. Downgrade is surfaced by the
-  address bar showing `http://...` (no new chrome/badge). Remaining engine
+  detected by Servo error titles at `LoadStatus::Complete` show a warning.
+  A generic load error can offer "Open insecure HTTP once"; certificate
+  errors offer only Retry/Back. HTTP requires explicit consent for that
+  navigation and does not create a host-wide bypass. A failed HTTP attempt
+  shows the native fallback-failed card. Remaining engine
   limits: in-page JS navigations, iframe HTTP children (mixed-content
   blocked), POST forms, and redirects/subresources are not upgraded.
 - **Native error pages and crash recovery (P0.5)**: load/certificate/
@@ -147,18 +157,20 @@ Fenovia does not claim these; they are tracked in
 - HTTPS-first upgrade covers Fenovia-controlled navigations (CLI startup
   web URLs, restored/reopened tabs, address bar, dials, bookmarks, history,
   Home/OpenPage, and preliminary download-URL checks) with local/private
-  exclusions and one-shot fallback; **not** in-page JS navigations, iframe
-  HTTP children (blocked as mixed content), POST/non-GET forms, or
-  redirect/subresource hops. Error/fallback detection uses exact Servo
-  built-in error titles at `LoadStatus::Complete`; downgrade is shown only
-  by the address bar and resets on restart. There is no address-bar
+  exclusions and an explicit one-time HTTP fallback option; **not** in-page
+  JS navigations, iframe HTTP children (blocked as mixed content),
+  POST/non-GET forms, or redirect/subresource hops. Error/fallback detection
+  uses exact Servo built-in error titles at `LoadStatus::Complete`; this
+  remains a heuristic, not a complete transport security policy. There is no address-bar
   suggestion/autocomplete (P1.3).
-- Downloads do not share the browser's cookies/session/auth, do not handle
-  `Content-Disposition`, and are not initiated from page content by Servo.
+- Downloads query Servo's cookie jar for the exact request URL on the
+  original host, stopping cookie forwarding after a cross-host redirect.
+  They still do not share general authentication/referrer headers, handle
+  `Content-Disposition`, or receive page-initiated downloads from Servo.
 - No address-bar suggestions/autocomplete, native context or copy/paste
   menus, drag-and-drop, favicons (letter avatars are used), reader mode,
   per-site permissions, private mode, extension support, print, or
-  single-instance lock.
+  second-instance URL handoff.
 - Find on internal pages is a cosmetic count only; web find reports no hit
   count. Crash recovery/error page UI is implemented (P0.5), but there is
   no crash report/stack UI and error state is not persisted; the synthetic
@@ -375,20 +387,17 @@ page cookies, and Upgrade to HTTPS; all toggles persist.
   bookmarks, history, Home/OpenPage, preliminary download-URL check/start),
   plus retry of error pages. It upgrades only `http` when the shield is
   on, skipping localhost/loopback/private IPv4/`::1`/`.local`/`.localhost`
-  and session-downgraded host keys; upgrades drop explicit `:80` and
-  preserve non-80 ports/path/query/fragment; non-http/https and shield-off
-  URLs are unchanged. On an upgraded HTTPS failure detected by exact Servo
-  error titles (`Error loading page`, `Certificate error`) at
-  `LoadStatus::Complete`, Fenovia records the normalized host in the
-  session-only downgrade set, rewrites the newest history entry from the
-  failed HTTPS URL to the original HTTP URL, loads the HTTP URL once, and
-  uses HTTP directly for that host afterward; if that also fails it shows
-  the native `The secure connection failed and the HTTP fallback also
-  failed.` card without looping. The downgrade is surfaced only by the
-  address bar showing `http://...`. Remaining limits: in-page JS
+  hosts; upgrades drop explicit `:80` and preserve non-80 ports/path/query/
+  fragment; non-http/https and shield-off URLs are unchanged. The shell
+  does not retain session-wide downgrade exceptions. When an upgraded
+  HTTPS navigation fails with a generic load error, the warning card may
+  offer the exact credential-free original HTTP URL as a secondary action.
+  Certificate failures never offer this action. Retry goes through
+  HTTPS-first, and selecting HTTP opens that URL once; a second failure
+  shows the fallback-failed card without looping. Remaining limits: in-page JS
   navigations, iframe HTTP children (Servo shows `Blocked as mixed
   content`), POST/non-GET forms, and redirect/subresource hops are not
-  upgraded; downgrade state resets on restart.
+  upgraded.
 - **Error pages / crash recovery**: `page_error.rs` models
   `ErrorKind { Load, Certificate, HttpsFallbackFailed, Crash }` and
   `PageError { url, retry_url, kind, detail }`; failures detected at
@@ -433,19 +442,24 @@ page cookies, and Upgrade to HTTPS; all toggles persist.
   records; startup truncates loaded records to the first 200 before
   recovery, so records beyond 200 are dropped),
   and a legacy `dial` string retained in the schema with no current UI.
-- There is no single-instance lock; do not run two Fenovia processes against
-  the same state file (the last writer wins).
+- A process-wide OS advisory lock on `profile.lock` now protects the
+  state file from concurrent Fenovia writers. A second process using the
+  same profile exits with a clear error; URL handoff is not yet implemented.
+  The lock file remains on disk and the OS releases its lock on process
+  exit, including a crash.
 
 ## Project layout
 
 | Path | Purpose |
 |---|---|
-| `shell/src/main.rs` | Window/event loop, app state, commands, Servo delegates (WebView + global), filter/cookie-shield integration, shared HTTPS-first policy application + one-shot fallback + session downgrade set, native error page/crash recovery, background WebView visibility/focus throttling, frame-ready filtering, `FENOVIA_STATS`/`FENOVIA_SHIELD_LOG`/`FENOVIA_TEST_ERROR`, chrome and internal-page/error-page drawing, input/focus/IME routing, CLI |
+| `shell/src/main.rs` | Window/event loop, app state, commands, Servo delegates (WebView + global), filter/cookie-shield integration, shared HTTPS-first policy application + explicit one-time HTTP fallback, native error page/crash recovery, background WebView visibility/focus throttling, frame-ready filtering, `FENOVIA_STATS`/`FENOVIA_SHIELD_LOG`/`FENOVIA_TEST_ERROR`, chrome and internal-page/error-page drawing, input/focus/IME routing, CLI |
 | `shell/src/liquid.rs` | GLSL liquid background ported from the design via glow `PaintCallback`, with visible-rect scissor clipping |
 | `shell/src/theme.rs` | Dark/light tokens, Outfit loading, painting helpers, logo/favicon/chrome primitives |
 | `shell/src/icons.rs` | Chrome icons traced from `ui/index.html` SVG paths |
 | `shell/src/keyutils.rs` | winit→keyboard-types conversion, adapted from Servoshell (MPL-2.0) |
 | `shell/src/storage.rs` | Config/downloads paths, atomic JSON persistence, corrupt backup |
+| `shell/src/profile_lock.rs` | OS advisory profile lock preventing concurrent writers |
+| `shell/core-check/` | Engine-independent test harness for URL, storage, filters, suggestions and error state |
 | `shell/src/url_util.rs` | Address normalization, five search engines, download-URL detection, filename sanitization/percent-decoding, local-host detection, shared HTTPS-first `SecureTarget`/`secure_navigation_target` policy |
 | `shell/src/page_error.rs` | `ErrorKind`/`PageError` model, exact Servo error-title mapping, headings/messages/actions, crash-detail sanitization |
 | `shell/src/filters.rs` | Request filter engine: 90-domain bundled list, ABP/uBO subset parser/matcher, options/exceptions, user `filters.txt` loader, stats |
@@ -462,6 +476,14 @@ page cookies, and Upgrade to HTTPS; all toggles persist.
 | `NOTICE.md`, `LICENSE` | Attribution and MIT license |
 
 ## Testing
+
+Engine-independent checks can run without compiling Servo:
+
+```bash
+cargo +1.101.0 test --manifest-path shell/core-check/Cargo.toml --locked
+```
+
+The following still requires the full Servo toolchain:
 
 ```bash
 cd shell && cargo test --offline

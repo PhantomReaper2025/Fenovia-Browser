@@ -1,0 +1,22 @@
+name: Fenovia core checks
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  core:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.101.0 --profile minimal --component rustfmt
+      - name: Check application formatting
+        run: cargo +1.101.0 fmt --manifest-path shell/Cargo.toml --check
+      - name: Check harness formatting
+        run: cargo +1.101.0 fmt --manifest-path shell/core-check/Cargo.toml --check
+      - name: Run engine-independent unit tests
+        run: cargo +1.101.0 test --manifest-path shell/core-check/Cargo.toml --locked

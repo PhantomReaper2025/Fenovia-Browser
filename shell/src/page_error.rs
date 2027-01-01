@@ -16,6 +16,7 @@ pub struct PageError {
     pub retry_url: String,
     pub kind: ErrorKind,
     pub detail: Option<String>,
+    http_fallback: Option<String>,
 }
 
 impl PageError {
@@ -25,6 +26,7 @@ impl PageError {
             retry_url: retry_url.into(),
             kind: ErrorKind::Load,
             detail: None,
+            http_fallback: None,
         }
     }
 
@@ -34,6 +36,7 @@ impl PageError {
             retry_url: retry_url.into(),
             kind: ErrorKind::Certificate,
             detail: None,
+            http_fallback: None,
         }
     }
 
@@ -43,6 +46,7 @@ impl PageError {
             retry_url: retry_url.into(),
             kind: ErrorKind::HttpsFallbackFailed,
             detail: None,
+            http_fallback: None,
         }
     }
 
@@ -52,6 +56,7 @@ impl PageError {
             retry_url: retry_url.into(),
             kind: ErrorKind::Crash,
             detail: sanitize_detail(reason),
+            http_fallback: None,
         }
     }
 
@@ -68,6 +73,22 @@ impl PageError {
         }
     }
 
+    /// Attach a one-time HTTP option to a failed HTTPS upgrade. Certificate
+    /// errors must never offer a downgrade. The caller also validates the
+    /// parsed URL and its origin before offering the option.
+    pub fn with_http_fallback(mut self, original: &str) -> Self {
+        if self.kind == ErrorKind::Load && original.starts_with("http://") {
+            self.http_fallback = Some(original.to_owned());
+            // Retry goes through HTTPS-first again, not straight to HTTP.
+            self.retry_url = original.to_owned();
+        }
+        self
+    }
+
+    pub fn http_fallback(&self) -> Option<&str> {
+        self.http_fallback.as_deref()
+    }
+
     pub fn heading(&self) -> &'static str {
         match self.kind {
             ErrorKind::Load | ErrorKind::Certificate | ErrorKind::HttpsFallbackFailed => {
@@ -79,6 +100,9 @@ impl PageError {
 
     pub fn message(&self) -> String {
         match self.kind {
+            ErrorKind::Load if self.http_fallback().is_some() => {
+                "The secure connection could not be established. You can retry securely or open this address once over unencrypted HTTP. Do not enter passwords or other sensitive information.".to_string()
+            }
             ErrorKind::Load => {
                 "The page could not be loaded. Check the address and your connection.".to_string()
             }
@@ -249,6 +273,34 @@ mod tests {
         let empty = PageError::crash("https://a.test/", "https://a.test/", " \n\t\u{0000} ");
         assert_eq!(empty.detail, None);
         assert_eq!(empty.message(), "The page crashed while rendering.");
+    }
+
+    #[test]
+    fn only_network_load_errors_offer_explicit_http_fallback() {
+        let https = "https://example.com/path";
+        let http = "http://example.com/path";
+        let error = PageError::load(https, https).with_http_fallback(http);
+        assert_eq!(error.http_fallback(), Some(http));
+        assert_eq!(error.retry_url, http);
+        assert!(error.message().contains("unencrypted HTTP"));
+        assert_eq!(
+            PageError::certificate(https, https)
+                .with_http_fallback(http)
+                .http_fallback(),
+            None
+        );
+        assert_eq!(
+            PageError::https_fallback_failed(http, http)
+                .with_http_fallback(http)
+                .http_fallback(),
+            None
+        );
+        assert_eq!(
+            PageError::load(https, https)
+                .with_http_fallback("file:///etc/passwd")
+                .http_fallback(),
+            None
+        );
     }
 
     #[test]

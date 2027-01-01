@@ -17,6 +17,7 @@ mod icons;
 mod keyutils;
 mod liquid;
 mod page_error;
+mod profile_lock;
 mod shortcuts;
 mod storage;
 #[allow(dead_code)]
@@ -115,7 +116,6 @@ impl Page {
 struct HttpsFallback {
     original: Url,
     upgraded: Url,
-    host_key: String,
 }
 
 struct Tab {
@@ -282,6 +282,7 @@ enum Command {
     Zoom(f32),
     ZoomReset,
     ErrorRetry,
+    ErrorContinueHttp,
     ErrorBack,
     ShieldChanged,
     ToggleRestoreTabs,
@@ -316,7 +317,6 @@ struct AppState {
     frames_ready_active: Cell<u64>,
     frames_ready_ignored: Cell<u64>,
     stats_next: Cell<Option<std::time::Instant>>,
-    https_downgraded: RefCell<HashSet<String>>,
     test_error_injected: Cell<bool>,
 }
 
@@ -436,13 +436,13 @@ impl AppState {
 
     fn secure_target(&self, url: &Url) -> (Url, Option<HttpsFallback>) {
         let shield_https = self.persisted.borrow().shield_https;
-        let downgraded = self.https_downgraded.borrow();
-        let target = url_util::secure_navigation_target(url, shield_https, &downgraded);
+        // A granted HTTP exception is one navigation only, never a host-wide
+        // change to the HTTPS-first policy.
+        let target = url_util::secure_navigation_target(url, shield_https, &HashSet::new());
         let fallback = if target.upgraded {
             Some(HttpsFallback {
                 original: url.clone(),
                 upgraded: target.url.clone(),
-                host_key: url_util::navigation_host_key(url.host_str().unwrap_or("")),
             })
         } else {
             None
@@ -872,6 +872,7 @@ impl AppState {
                 | Command::Reload
                 | Command::HardReload
                 | Command::ErrorRetry
+                | Command::ErrorContinueHttp
                 | Command::ErrorBack
                 | Command::CancelDownload(_)
                 | Command::RemoveDownload(_)
@@ -1026,6 +1027,7 @@ impl AppState {
                 }
             }
             Command::ErrorRetry => self.retry_active_error(),
+            Command::ErrorContinueHttp => self.continue_insecure_active_error(),
             Command::ErrorBack => self.back_from_error(),
             Command::Home => self.navigate_active("fenovia://newtab"),
             Command::ToggleBookmark => {
@@ -1335,6 +1337,51 @@ impl AppState {
         self.window.request_redraw();
     }
 
+    /// Open the exact original HTTP URL only after the user selects the
+    /// warning card's explicit insecure action. No session-wide downgrade.
+    fn continue_insecure_active_error(&self) {
+        let index = self.active_tab_index();
+        let target = {
+            let tabs = self.tabs.borrow();
+            tabs.get(index)
+                .and_then(|tab| tab.error.as_ref())
+                .and_then(PageError::http_fallback)
+                .and_then(|url| Url::parse(url).ok())
+        };
+        let Some(target) = target.filter(|url| {
+            url.scheme() == "http"
+                && url.host_str().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+        }) else {
+            return;
+        };
+        let canonical = target.to_string();
+        let loaded = {
+            let mut tabs = self.tabs.borrow_mut();
+            tabs.get_mut(index).map(|tab| {
+                tab.error = None;
+                tab.https_fallback = None;
+                tab.fallback_in_progress = true;
+                tab.url = canonical.clone();
+                tab.title = Arc::from(url_util::host_of(&canonical));
+                tab.needs_paint = true;
+                tab.webview.clone()
+            })
+        };
+        if let Some(webview) = loaded {
+            self.pointer_in_page.set(false);
+            self.pressed_web.set(None);
+            webview.load(target);
+            self.kick_sweep();
+            self.sync_chrome_location();
+            self.sync_webview_focus();
+            self.update_window_title();
+            self.save_session();
+            self.window.request_redraw();
+        }
+    }
+
     fn back_from_error(&self) {
         let index = self.active_tab_index();
         let webview = {
@@ -1404,49 +1451,7 @@ impl AppState {
             Some(url) if is_http_url(&url) => url,
             _ => tab_url,
         };
-        if let Some(fb) = fallback.clone() {
-            if same_url(&failed_url, fb.upgraded.as_str()) {
-                let already_downgraded = self.https_downgraded.borrow().contains(&fb.host_key);
-                if !already_downgraded {
-                    self.https_downgraded
-                        .borrow_mut()
-                        .insert(fb.host_key.clone());
-                    let original_canonical = fb.original.to_string();
-                    let host_title = url_util::host_of(&original_canonical);
-                    {
-                        let mut persisted = self.persisted.borrow_mut();
-                        if let Some(entry) = persisted.history.first_mut() {
-                            if same_url(&entry.1, &failed_url) {
-                                entry.1 = original_canonical.clone();
-                                entry.0 = host_title.clone();
-                            }
-                        }
-                        save_persisted(&persisted);
-                    }
-                    {
-                        let mut tabs = self.tabs.borrow_mut();
-                        if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == id) {
-                            tab.https_fallback = None;
-                            tab.error = None;
-                            tab.fallback_in_progress = true;
-                            tab.url = original_canonical;
-                            tab.title = Arc::from(url_util::host_of(&tab.url));
-                            tab.needs_paint = true;
-                        }
-                    }
-                    self.pointer_in_page.set(false);
-                    self.pressed_web.set(None);
-                    webview.load(fb.original.clone());
-                    self.kick_sweep();
-                    self.sync_chrome_location();
-                    self.update_window_title();
-                    self.save_session();
-                    self.window.request_redraw();
-                    return true;
-                }
-            }
-        }
-        let error = if fallback_in_progress {
+        let mut error = if fallback_in_progress {
             PageError::https_fallback_failed(failed_url.clone(), failed_url.clone())
         } else {
             match PageError::from_servo_error_title(title, failed_url.clone(), failed_url.clone()) {
@@ -1454,6 +1459,17 @@ impl AppState {
                 None => return false,
             }
         };
+        if let Some(fb) = fallback {
+            if same_url(&failed_url, fb.upgraded.as_str())
+                && fb.original.scheme() == "http"
+                && fb.original.username().is_empty()
+                && fb.original.password().is_none()
+            {
+                // This only offers a button for generic load failures; the
+                // error model rejects certificate failures and failed retries.
+                error = error.with_http_fallback(fb.original.as_str());
+            }
+        }
         {
             let mut tabs = self.tabs.borrow_mut();
             if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == id) {
@@ -2757,7 +2773,21 @@ impl AppState {
         let message_galley = painter.layout(message, outfit(14.0, 400), pal.dim, inner_w);
         let message_h = message_galley.size().y;
         let button_h = 34.0f32;
-        let card_h = 28.0 + lh(27.0) + 10.0 + lh(13.0) + 14.0 + message_h + 22.0 + button_h + 28.0;
+        let extra_button_h = if error.http_fallback().is_some() {
+            button_h + 10.0
+        } else {
+            0.0
+        };
+        let card_h = 28.0
+            + lh(27.0)
+            + 10.0
+            + lh(13.0)
+            + 14.0
+            + message_h
+            + 22.0
+            + button_h
+            + extra_button_h
+            + 28.0;
         let top = (rect.min.y + (rect.height() - card_h) / 2.0).max(rect.min.y + 28.0);
         let card_rect = Rect::from_min_size(
             Pos2::new(rect.min.x + (rect.width() - card_w) / 2.0, top),
@@ -2846,6 +2876,33 @@ impl AppState {
         );
         if can_back && back_resp.clicked() {
             commands.push(Command::ErrorBack);
+        }
+
+        if error.http_fallback().is_some() {
+            let label = "Open insecure HTTP once";
+            let font = outfit(14.0, 500);
+            let width = (measure(&painter, label, font.clone()) + 36.0).min(inner_w);
+            let insecure_rect = Rect::from_min_size(
+                Pos2::new(ix, y + button_h + 10.0),
+                Vec2::new(width, button_h),
+            );
+            let response = ui.allocate_rect(insecure_rect, Sense::click());
+            let fill = if response.hovered() {
+                pal.raise
+            } else {
+                pal.select_bg
+            };
+            rounded_fill(&painter, insecure_rect, 10.0, fill);
+            rounded_stroke(
+                &painter,
+                insecure_rect,
+                10.0,
+                Stroke::new(1.0_f32, pal.dawn),
+            );
+            centred_text(&painter, insecure_rect.center(), label, font, pal.dawn);
+            if response.clicked() {
+                commands.push(Command::ErrorContinueHttp);
+            }
         }
     }
 
@@ -3973,7 +4030,6 @@ impl ApplicationHandler<WakerEvent> for App {
             frames_ready_active: Cell::new(0),
             frames_ready_ignored: Cell::new(0),
             stats_next: Cell::new(None),
-            https_downgraded: RefCell::new(HashSet::new()),
             test_error_injected: Cell::new(false),
         });
         state
@@ -4518,6 +4574,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     if open_new_tab && starts.is_empty() {
         starts.push("fenovia://newtab".to_string());
     }
+    // Own the profile before any state is read or written by the event loop.
+    let _profile_lock = profile_lock::ProfileLock::acquire(&storage::state_path())?;
     let event_loop = EventLoop::with_user_event()
         .build()
         .expect("Failed to create EventLoop");

@@ -229,8 +229,8 @@ Runtime-only state:
   pixel `size`, `https_fallback: Option<HttpsFallback>` and
   `fallback_in_progress: bool` (one-shot HTTPS→HTTP fallback tracking), and
   `error: Option<PageError>` (active native error state). `HttpsFallback`
-  stores the original HTTP `Url`, the upgraded `Url`, and the normalized
-  `host_key`; all of these are runtime-only and not persisted.
+  stores the original HTTP `Url` and the upgraded `Url`; both are
+  runtime-only and not persisted.
 - `Chrome`: location text plus `location_dirty`, focus request flags for
   location/new-tab search/find, `search_text`, `find_text`, popup open
   booleans and rects, `toolbar_height`, blob animation state, loading sweep
@@ -240,8 +240,7 @@ Runtime-only state:
   modifiers and cursor, `UserContentManager`, cookie script handle,
   `filters: FilterList`, session-only `blocked: Cell<u64>` (incremented
   once per matching filter interception callback — see "Request filters"),
-  session-only `https_downgraded: RefCell<HashSet<String>>` (normalized
-  host keys downgraded for this process only), `test_error_injected:
+  `test_error_injected:
   Cell<bool>` (one-shot synthetic error injection), closed flag, window
   focus flag, `occluded: Cell<bool>` (fed by `WindowEvent::Occluded`),
   `pressed_web: Option<(WebViewId, ServoMouseButton)>`,
@@ -286,10 +285,9 @@ cancel/remove, minimize/maximize/fullscreen); everything else, including
 
 1. `url_util::normalize_address(address, search_engine)`.
 2. Apply the shared HTTPS-first policy through `secure_target` /
-   `url_util::secure_navigation_target(url, shield_https,
-   &https_downgraded)`: non-local `http` URLs upgrade to `https` and drop
-   an explicit `:80` port unless the host is in the session downgrade set
-   or the HTTPS shield is off (see "HTTPS-first navigation policy").
+   `url_util::secure_navigation_target`: non-local `http` URLs upgrade to
+   `https` and drop an explicit `:80` port when the HTTPS shield is on
+   (see "HTTPS-first navigation policy"). The shell passes no downgrade set.
 3. If `is_download_url` matches the upgraded target's last path segment
    against the known extension list, start a download for the upgraded URL
    (preliminary upgrade parity) and navigate to `fenovia://downloads`.
@@ -336,8 +334,8 @@ SecureTarget { url, upgraded }` is the single shared policy:
 - `is_local_host` excludes `localhost`, loopback and private IPv4
   addresses, IPv6 loopback (`::1`, including bracketed input), and names
   ending in `.local`/`.localhost` (trailing-dot and case normalized).
-- Hosts whose normalized key (`navigation_host_key`: trim dots/whitespace,
-  lowercase) is in the session-only `https_downgraded` set are left HTTP.
+- The policy helper accepts a legacy downgrade set; the shell passes an empty
+  set so no host-wide insecure exception persists.
 - An upgrade changes the scheme to `https` and drops an explicit `:80`
   port while preserving non-80 ports, path, query, and fragment.
 
@@ -345,52 +343,34 @@ The policy is applied in both Fenovia-controlled entry paths:
 
 - `new_tab` for `Page::Web` URLs: CLI startup URLs, restored-session web
   tabs, and reopened closed-tab web entries. The tab stores the one-shot
-  `HttpsFallback { original, upgraded, host_key }` when an upgrade occurs.
+  `HttpsFallback { original, upgraded }` when an upgrade occurs.
 - `navigate_active`: address bar, new-tab dials, bookmarks, history,
   Home/OpenPage, and the download-URL extension check/start (which receives
   the upgraded target for preliminary upgrade parity). `retry_active_error`
   also applies the policy to the error's `retry_url`.
 
-Fallback and downgrade flow:
+Fallback and downgrade flow (unreleased candidate):
 
-1. The tab's `https_fallback` holds the original HTTP URL, upgraded HTTPS
-   URL, and normalized host key while the upgraded URL is loading.
-2. Error titles are detected at `LoadStatus::Complete` (Servo failures emit
-   Started/URL/title/HeadParsed/Complete; `Stopped` is not relied on).
-   `notify_page_title_changed` skips recording exact error titles, and
-   `notify_load_status_changed` calls `handle_servo_load_error` when
-   `webview.page_title()` matches `page_error::from_servo_error_title`
-   (`Error loading page` / `Certificate error`).
-3. If the failed URL matches the upgraded URL and the host is not already
-   downgraded: insert the host key into the session `https_downgraded` set,
-   rewrite the newest history entry if it points at the failed HTTPS URL to
-   the original HTTP URL with a host-placeholder title, clear the fallback
-   and error, set `fallback_in_progress = true`, set the tab URL/title to
-   the original HTTP URL, save session, and `webview.load(original_http)`.
-   Later navigations to that host go HTTP directly for the rest of the
-   session.
-4. If the fallback load also fails, `fallback_in_progress` produces
-   `PageError::https_fallback_failed(failed_url, failed_url)` and the native
-   error card; it does not retry again (bounded, no loop).
-5. Direct un-upgraded HTTPS (or non-upgrade) failures produce
-   `Load`/`Certificate` native errors without fallback.
-6. `notify_url_changed` ignores a stale initial `about:blank` callback when
-   a tab already has an HTTP(S) URL (racing address-bar navigation), so the
-   pending navigation is not overwritten and fallback metadata is not
-   cleared; it also clears fallback metadata when a committed URL is not the
-   upgraded URL.
-
-Downgrade is surfaced only through the existing address bar showing
-`http://...`; no new chrome, badge, or popup was added. The downgrade set
-is session-only and is not persisted in `state.json`.
+1. Track the credential-free original HTTP URL and its upgraded HTTPS URL.
+2. Detect exact Servo error titles at `LoadStatus::Complete`. These titles
+   are a heuristic and need a typed engine error once exposed.
+3. On a matching generic HTTPS load failure, show a native warning card
+   with Retry, Back, and an explicit "Open insecure HTTP once" action.
+   Certificate failures never offer HTTP. No request is downgraded
+   automatically and no host-wide downgrade exception is stored.
+4. Retry repeats the HTTPS-first policy. Only the explicit action loads
+   the original HTTP URL; subsequent Fenovia-controlled navigations
+   reapply HTTPS-first. Failure of the HTTP attempt gets the bounded
+   fallback-failed card.
+5. Existing stale `about:blank` and URL-mismatch guards remain in place.
 
 Engine-limited coverage matrix:
 
 | Navigation/resource | Upgraded? | Notes |
 |---|---|---|
-| Fenovia-controlled entry (CLI, restored/reopened tab, address bar, dials, bookmarks, history, Home/OpenPage) | Yes (non-local HTTP, shield on) | Shared policy; session downgrade respected |
+| Fenovia-controlled entry (CLI, restored/reopened tab, address bar, dials, bookmarks, history, Home/OpenPage) | Yes (non-local HTTP, shield on) | Shared policy; no session-wide bypass |
 | Direct `https://` loads and local/private hosts | No | HTTPS left as-is; local hosts excluded |
-| One-shot HTTPS failure | Falls back once to HTTP | Exact Servo error title at `Complete`; host marked downgraded for session |
+| HTTPS upgrade failure | Explicit HTTP option only on generic load error | Certificate errors fail closed; no silent fallback |
 | In-page JS navigation (`location`, links) | No | No safe Servo 0.9 delegate/policy hook; cancel+load risks navigation wedge, `request_navigation` lacks frame/method info, global `network_enforce_tls_enabled` breaks local exclusions and lacks fallback |
 | Iframe child HTTP navigation | No | After HTTPS top document, Servo does not request the HTTP child and reports mixed content |
 | POST/non-GET forms | No | Form bodies/API limits; measured HTTP POST remains HTTP |
@@ -772,8 +752,10 @@ Worker behavior:
 - Builds a ureq 3 agent with connect timeout 15 s, per-read timeout 30 s,
   receive-response timeout 30 s, a Chrome-like `Fenovia/1.1` user agent,
   `Accept: */*`, rustls with platform certificate verifier, and an
-  environment proxy when available. It does not send browser cookies,
-  referrer, or authentication headers.
+  environment proxy when available. Workers ask the UI thread for Servo
+  cookies for each exact URL on the original host; cookie forwarding stops
+  on the first cross-host redirect. Referrer and other authentication
+  headers are not integrated.
 - Reads in 64 KiB chunks; checks cancellation before and after reads; caps
   cumulative bytes at 4 GiB and fails if exceeded; writes to the part file;
   updates `size` every 256 KiB and throttles UI notifications to at most
@@ -821,11 +803,11 @@ cannot currently trigger downloads.
   is removed; on Unix the parent directory is fsynced best-effort after the
   rename.
 
-There is no debounce, segmentation, lockfile, or background writer: saves
-happen synchronously on the event thread from `save_session` /
-`update_history_title` / `sync_downloads` and the history/provenance paths.
-The full state (including history/downloads/provenance) is rewritten each
-time. Two processes can overwrite each other.
+An OS advisory lock (`profile_lock.rs`) is acquired before the event loop
+loads or saves state. A second process using that profile fails to start;
+the OS unlocks on exit or crash. URL handoff is not implemented. There is
+still no debounce, segmentation, or background writer: saves rewrite the
+whole state synchronously on the event thread.
 
 ## Internal pages and chrome
 
@@ -860,6 +842,9 @@ a 0.8 s gradient underline started on navigation/load start. The design's
 `.92` popup background and lightening shadows are preserved.
 
 ## Security and privacy model
+
+The unreleased hardened fallback and profile lock described above do not
+make Servo fully sandboxed or safe for arbitrary sites.
 
 - **URL inputs**: the address allow-list and dangerous-scheme filter are in
   `url_util.rs` (see above); downloads additionally reject non-HTTP(S) URLs
@@ -918,23 +903,13 @@ a 0.8 s gradient underline started on navigation/load start. The design's
     by XHR/Set-Cookie after the document script ran are not blocked; the
     jar is in-memory for this app and cross-process jar persistence was not
     observed.
-  - **HTTPS upgrade / fallback (P0.4)** uses the shared
-    `secure_navigation_target` policy (`url_util.rs`) in `new_tab` (CLI
-    startup web URLs, restored-session web tabs, reopened closed tabs) and
-    `navigate_active` (address bar, dials, bookmarks, history, Home/
-    OpenPage, preliminary download-URL upgrade), honoring `shield_https`
-    and the session-only downgraded-host set. Localhost/loopback/private
-    IPv4/`::1`/`.local`/`.localhost` are excluded; upgrades drop explicit
-    `:80` and preserve non-80 ports/path/query/fragment. A failed upgraded
-    HTTPS load triggers a one-shot HTTP fallback on exact Servo error titles
-    at `LoadStatus::Complete`, records the host as downgraded for the
-    session, rewrites the newest history entry, and shows the downgrade
-    only through the address bar (`http://...`). A fallback failure shows
-    the native `HttpsFallbackFailed` error card (no loop). Limits:
-    in-page JS navigations, iframe HTTP child navigations (mixed-content
-    blocked), POST/non-GET forms, and redirect hops/subresources are not
-    upgraded with Servo 0.9 embedder hooks; error detection is the exact
-    title heuristic; no address-bar suggestions (P1.3).
+  - **HTTPS upgrade / fallback (P0.4)** applies the shared policy at
+    Fenovia-controlled navigation entry points. A generic failed HTTPS
+    upgrade can offer a warning with explicit one-time HTTP consent;
+    certificate errors never offer HTTP, and no session-wide bypass is
+    stored. A second failure displays `HttpsFallbackFailed`. The policy
+    does not yet cover in-page JavaScript, POST forms, redirects or
+    subresources, and built-in title detection is still heuristic.
   - **Error pages and crash recovery (P0.5)** renders a native glass card
     in the content rect for Load/Certificate/HttpsFallbackFailed/Crash,
     hides/unfocuses the WebView, routes input to egui via
@@ -947,8 +922,9 @@ a 0.8 s gradient underline started on navigation/load start. The design's
     invoke `notify_crashed` or force a real pipeline panic.
 - **Isolation**: Fenovia is one native process; Servo runs in-process.
   There is no OS sandbox, per-site permission prompt model, private mode,
-  extension system, or multi-instance protection. `file://` and local HTTP
-  are allowed by the address filter depending on user input.
+  or extension system. The profile lock protects shared state, not web
+  isolation. `file://` and local HTTP are allowed by the address filter
+  depending on user input.
 - **Process liveness**: delegate callbacks use a raw pointer to `AppState`
   that is valid only during the event loop; tab WebViews are dropped before
   `AppState` on shutdown. Renderer crashes produce the native error page
@@ -995,27 +971,28 @@ The full prioritized roadmap with proposed designs and file lists is in
   scripts can print Servo engine/console errors.
 - HTTPS-first/error pages (P0.4/P0.5): Fenovia-controlled navigations
   (CLI/restored/reopened, address bar, dials, bookmarks, history, Home/
-  OpenPage) are upgraded and get one-shot HTTP fallback + per-host session
-  downgrade, but in-page JS navigations, iframe HTTP children
+  OpenPage) are upgraded and can offer explicit one-time HTTP fallback
+  on generic load failures, not certificate errors. In-page JS navigations,
+  iframe HTTP children
   (mixed-content blocked), POST/non-GET forms, and redirect/subresource
   hops are not upgraded. Error/fallback detection relies on exact Servo
   built-in error titles (`Error loading page`, `Certificate error`) at
   `LoadStatus::Complete`; `Stopped` is not used. The crash hook
   (`FENOVIA_TEST_ERROR=crash`) sets the error UI without invoking
-  `notify_crashed` or forcing a real renderer panic. Downgrade is shown
-  only by the address bar displaying `http://...` (no badge/chrome), the
-  downgrade set is session-only, and no address-bar suggestions/autocomplete
-  exists (P1.3).
+  `notify_crashed` or forcing a real renderer panic. There is no persistent
+  security indicator for ordinary loaded HTTP pages, and the suggestion
+  ranking module is not yet connected to the address bar (P1.3).
 - Input/accessibility: IME is minimal, accessibility relies on egui's
   defaults, there is no native context/copy/paste menu or drag-and-drop,
   and wheel/touch gesture support is limited (no pinch zoom).
-- Downloads: no cookie/session/auth/referrer sharing, no
-  `Content-Disposition` or web-initiated downloads, no resume, no retry
-  automation. Ctrl+S saves raw URL content only.
+- Downloads: same-host cookie lookup is implemented, but referrer/general
+  authentication, `Content-Disposition`, web-initiated downloads, resume,
+  and retry automation remain incomplete. Ctrl+S saves raw URL content.
 - Settings/state: zoom is per-tab runtime state and is not restored; there
   is no address-bar suggestion/autocomplete, favicons are letter avatars, no
   reader mode, print, private mode, per-site permissions, extensions, or
-  single-instance lock; state saves are synchronous and whole-file.
+  URL handoff from a second process. State saves are synchronous and
+  whole-file; a profile lock now prevents competing writers.
 - Shell: native error page/crash recovery is implemented (P0.5) with
   Retry/Reload/Back, but there is no crash report/stack UI and error
   state is not persisted; no tab overflow UI (tabs shrink to fit); no
@@ -1029,7 +1006,7 @@ Unit tests are colocated in the modules and run with:
 cd shell && cargo test --offline
 ```
 
-Current suite: **69 tests** — 17 filters (parser comments/hosts-file
+Historical 1.3.0 suite: **69 tests** — 17 filters (parser comments/hosts-file
 conversion, domain anchors/spoof rejection, separators/wildcards/anchors/
 case, resource-type options, party options and edge cases, domain options,
 malformed/unknown option skipping, cosmetic/regex skipping, exceptions,

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased — candidate security and reliability hardening
+
+- Replace silent HTTPS downgrade with an explicit one-time insecure HTTP action after generic upgrade failures. No fallback on certificate failures, no session-wide host bypass.
+- Refuse competing browser processes that use the same profile using an OS advisory lock. URL handoff remains future work.
+- Add locked engine-independent Rust tests and a read-only GitHub Actions core-check workflow; full app compilation and Xvfb integration tests remain release gates.
+
 ## 1.3.0 — 2026-12-24 (P0.4 HTTPS-first navigations + fallback, P0.5 native error pages/crash recovery)
 
 Minor release on top of the already-pushed 1.2.0. P0.4 extends the

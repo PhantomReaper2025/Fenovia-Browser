@@ -1,5 +1,7 @@
 # Fenovia upgrades and roadmap
 
+> Unreleased candidate patch: P0.4 now requires explicit HTTP fallback consent and never offers it on certificate errors. P1.1 cookie lookup landed in later main-branch code (still no page-initiated downloads or Content-Disposition). P1.3 ranking exists but is not connected to the UI. P1.8 now has profile locking, but not URL handoff. P0.6 adds a lightweight core CI gate. Full native release build and 90 application tests pass; graphical verification is still pending; the historical 1.3.0 implementation/evidence below is retained as such.
+
 Status for release **1.3.0** (2026-12-24). P0.1 (background WebView
 throttling) and P0.2 (liquid background cost) are implemented in 1.1.1
 (and unchanged since). P0.3 (request filters, user lists, cookie

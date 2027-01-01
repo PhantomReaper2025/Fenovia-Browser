@@ -4,3 +4,5 @@ __pycache__/
 .cache/
 *.png.tmp
 shell/target/
+
+shell/core-check/target/
